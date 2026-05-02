@@ -15,25 +15,28 @@ export async function loginToScele(username, password) {
     await page.fill('input[name="username"]', username);
     await page.fill('input[name="password"]', password);
 
+    // Klik submit lalu tunggu navigasi — jangan race antara click dan waitForLoadState
     await Promise.all([
-      page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => undefined),
-      page.click('button[type="submit"], input[type="submit"], #loginbtn'),
+      page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 30000 }),
+      page.click('#loginbtn, button[type="submit"], input[type="submit"]'),
     ]);
 
-    const loginError = await page
-      .locator('.loginerrors, .alert-danger, [role="alert"]')
-      .first()
-      .textContent({ timeout: 2000 })
-      .catch(() => null);
-    const stillOnLogin = page.url().includes('/login/');
+    // Tunggu sebentar agar redirect akhir selesai
+    await page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => undefined);
 
-    if (stillOnLogin || loginError) {
-      throw new Error('Username/password SCELE tidak valid atau login ditolak.');
-    }
+    const currentUrl = page.url();
+    const stillOnLogin = currentUrl.includes('/login/');
 
-    const pageHeader = await page.locator('#page-header').count().catch(() => 0);
-    if (pageHeader === 0) {
-      throw new Error('Login SCELE belum terkonfirmasi.');
+    if (stillOnLogin) {
+      // Cek apakah ada pesan error eksplisit dari SCELE
+      const errorText = await page
+        .locator('#loginerrormessage, .loginerrors, .alert-danger')
+        .first()
+        .textContent({ timeout: 2000 })
+        .catch(() => null);
+
+      const reason = errorText?.trim() || 'Username/password SCELE tidak valid atau login ditolak.';
+      throw new Error(reason);
     }
 
     return await context.storageState();
