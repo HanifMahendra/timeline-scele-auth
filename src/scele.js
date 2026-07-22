@@ -2,10 +2,13 @@ import { chromium } from 'playwright';
 
 const SCELE_LOGIN_URL = 'https://scele.cs.ui.ac.id/login/index.php';
 
-export async function loginToScele(username, password) {
+export async function loginToScele(username, password, { signal } = {}) {
+  if (signal?.aborted) throw new Error('LOGIN_ABORTED');
   const browser = await chromium.launch({
     headless: true,
   });
+  const abort = () => browser.close().catch(() => undefined);
+  signal?.addEventListener('abort', abort, { once: true });
 
   try {
     const context = await browser.newContext();
@@ -41,6 +44,7 @@ export async function loginToScele(username, password) {
 
     return await context.storageState();
   } finally {
+    signal?.removeEventListener('abort', abort);
     await browser.close();
   }
 }

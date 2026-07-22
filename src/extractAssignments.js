@@ -1,3 +1,5 @@
+import { addActivityMetadata, extractMoodleCourseId } from './identity.js';
+
 const ACTIVITY_TYPES = new Set(['assignment', 'quiz', 'lab']);
 
 const LAB_PATTERN = /\b(lab|laboratorium|praktikum|praktik)\b/i;
@@ -205,7 +207,6 @@ function buildItem({ block, title, url, courseName, courseUrl }) {
   const rawDeadlineText = stripTags(block);
   const rawText = cleanText(rawDeadlineText);
   const candidateText = cleanText([title, rawText, url].filter(Boolean).join(' '));
-  const isWeeklyReflection = courseName === 'Sistem Interaksi' && WEEKLY_REFLECTION_PATTERN.test(candidateText);
   const deadlineText = extractDeadlineText(rawDeadlineText);
   const deadlineISO = parseDeadline(deadlineText) || parseNumericDateDeadline(deadlineText);
   const type = detectType({ text: candidateText, url, deadlineISO });
@@ -218,8 +219,6 @@ function buildItem({ block, title, url, courseName, courseUrl }) {
   );
   if (!finalTitle || finalTitle.length < 3) return null;
   if (NON_ACTIONABLE_TITLE_PATTERN.test(finalTitle)) return null;
-  if (!deadlineISO && !isWeeklyReflection) return null;
-  if (isWeeklyReflection && !deadlineISO) return null;
   return {
     title: finalTitle.slice(0, 200), type, course: courseName,
     deadlineText: deadlineText || null, deadlineISO,
@@ -278,15 +277,18 @@ export function extractFromHtml(htmlContent, courseName, courseUrl) {
 
 export function extractAllAssignments(scrapeResults) {
   const allItems = [];
-  for (const { name, url, html } of scrapeResults) {
+  for (const { courseId: suppliedCourseId, name, url, html, success = true } of scrapeResults) {
+    if (!success) continue;
     if (!html) continue;
+    const courseId = suppliedCourseId || extractMoodleCourseId(url);
+    if (!courseId) continue;
     const items = extractFromHtml(html, name, url);
-    allItems.push(...items);
+    allItems.push(...items.map((item) => addActivityMetadata(item, courseId)));
   }
 
   const seen = new Set();
   const unique = allItems.filter((item) => {
-    const key = `${item.url}|${item.title}`;
+    const key = item.activityId;
     if (seen.has(key)) return false;
     seen.add(key);
     return true;

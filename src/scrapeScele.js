@@ -1,9 +1,49 @@
 import { chromium } from 'playwright';
+import { extractMoodleCourseId } from './identity.js';
+import { validateSceleUrl } from './urlValidator.js';
 
 const SCELE_DASHBOARD_URL = 'https://scele.cs.ui.ac.id/my/';
 
-export async function scrapeUserCourses(storageState) {
+export function normalizeDiscoveredCourse({ name, url }) {
+  const validation = validateSceleUrl(url);
+  const courseName = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (!validation.valid) {
+    return {
+      courseId: null,
+      name: courseName,
+      url: '',
+      html: '',
+      success: false,
+      errorCode: validation.reason,
+      error: 'Course URL is not an allowed SCELE URL.',
+    };
+  }
+
+  const courseId = extractMoodleCourseId(validation.normalizedUrl);
+  if (!courseId) {
+    return {
+      courseId: null,
+      name: courseName,
+      url: validation.normalizedUrl,
+      html: '',
+      success: false,
+      errorCode: 'COURSE_ID_INVALID',
+      error: 'Course URL does not contain a valid Moodle course ID.',
+    };
+  }
+
+  return {
+    courseId,
+    name: courseName,
+    url: validation.normalizedUrl,
+  };
+}
+
+export async function scrapeUserCourses(storageState, { signal } = {}) {
+  if (signal?.aborted) throw new Error('SCRAPE_ABORTED');
   const browser = await chromium.launch({ headless: true });
+  const abort = () => browser.close().catch(() => undefined);
+  signal?.addEventListener('abort', abort, { once: true });
   try {
     const context = await browser.newContext({ storageState });
     const page = await context.newPage();
@@ -28,34 +68,68 @@ export async function scrapeUserCourses(storageState) {
       return links;
     });
 
-    // Deduplikasi berdasarkan URL
-    const seen = new Set();
-    const courses = courseLinks.filter(({ url }) => {
-      if (seen.has(url)) return false;
-      seen.add(url);
-      return true;
-    });
-
-    if (courses.length === 0) {
-      throw new Error('Tidak ada course ditemukan di dashboard SCELE.');
+    if (courseLinks.length === 0) {
+      return [];
     }
 
-    // Scrape HTML tiap course
     const results = [];
+    const courses = [];
+    const seenCourseIds = new Set();
+    const seenInvalid = new Set();
+
+    for (const link of courseLinks) {
+      if (signal?.aborted) throw new Error('SCRAPE_ABORTED');
+      const normalized = normalizeDiscoveredCourse(link);
+      if (!normalized.success && normalized.errorCode) {
+        const invalidKey = `${normalized.errorCode}|${normalized.name}|${normalized.url}`;
+        if (!seenInvalid.has(invalidKey)) {
+          seenInvalid.add(invalidKey);
+          results.push(normalized);
+        }
+        continue;
+      }
+      if (seenCourseIds.has(normalized.courseId)) continue;
+      seenCourseIds.add(normalized.courseId);
+      courses.push(normalized);
+    }
+
+    // Scrape HTML tiap course secara sequential agar tidak agresif ke SCELE.
     for (const course of courses) {
+      if (signal?.aborted) throw new Error('SCRAPE_ABORTED');
+      let coursePage;
       try {
-        const coursePage = await context.newPage();
+        coursePage = await context.newPage();
         await coursePage.goto(course.url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+        const finalUrl = validateSceleUrl(coursePage.url());
+        if (!finalUrl.valid || coursePage.url().includes('/login/')) {
+          throw new Error('Course navigation left the authenticated SCELE course page.');
+        }
         const html = await coursePage.content();
-        await coursePage.close();
-        results.push({ name: course.name, url: course.url, html, success: true });
+        results.push({
+          courseId: course.courseId,
+          name: course.name,
+          url: course.url,
+          html,
+          success: true,
+        });
       } catch (err) {
-        results.push({ name: course.name, url: course.url, html: '', success: false, error: err.message });
+        results.push({
+          courseId: course.courseId,
+          name: course.name,
+          url: course.url,
+          html: '',
+          success: false,
+          errorCode: 'COURSE_SCRAPE_FAILED',
+          error: err instanceof Error ? err.message : 'Course scrape failed.',
+        });
+      } finally {
+        await coursePage?.close().catch(() => undefined);
       }
     }
 
     return results;
   } finally {
+    signal?.removeEventListener('abort', abort);
     await browser.close();
   }
 }
