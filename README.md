@@ -99,6 +99,14 @@ production atau SCELE.
 
 ### `POST /scrape`
 
+Sebelum membuka halaman course, service memfilter link dashboard secara
+fail-closed berdasarkan tahun akademik Asia/Jakarta. Januari-Juni hanya
+menerima `(tahun-1)/tahun`; Juli-Desember hanya menerima
+`tahun/(tahun+1)`. Label penuh (`2026/2027`), pemisah tanda hubung, dan bentuk
+singkat (`2026/27`) didukung. Course lama, masa depan, atau tanpa label tahun
+yang valid tidak dinavigasi. Jika tidak ada course tahun aktif, scrape gagal
+aman dan timeline terakhir tetap dipertahankan.
+
 A successful full scrape writes the backward-compatible timeline:
 
 ```json
@@ -265,6 +273,8 @@ repository.
 
 ## Safety policy
 
+- Course hanya dinavigasi bila label tahun akademiknya cocok dengan tahun
+  aktif di zona waktu `Asia/Jakarta` (batas pergantian 1 Juli).
 - Course navigation and activity links accept exact
   `https://scele.cs.ui.ac.id` URLs only.
 - Course pages remain sequential; the service does not fan out requests.

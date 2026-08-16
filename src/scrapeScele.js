@@ -1,4 +1,5 @@
 import { chromium } from 'playwright';
+import { filterCoursesForActiveAcademicYear } from './academicYear.js';
 import { extractMoodleCourseId } from './identity.js';
 import { validateSceleUrl } from './urlValidator.js';
 
@@ -39,7 +40,7 @@ export function normalizeDiscoveredCourse({ name, url }) {
   };
 }
 
-export async function scrapeUserCourses(storageState, { signal } = {}) {
+export async function scrapeUserCourses(storageState, { signal, now = new Date() } = {}) {
   if (signal?.aborted) throw new Error('SCRAPE_ABORTED');
   const browser = await chromium.launch({ headless: true });
   const abort = () => browser.close().catch(() => undefined);
@@ -68,7 +69,9 @@ export async function scrapeUserCourses(storageState, { signal } = {}) {
       return links;
     });
 
-    if (courseLinks.length === 0) {
+    const activeCourseLinks = filterCoursesForActiveAcademicYear(courseLinks, { now });
+
+    if (activeCourseLinks.length === 0) {
       return [];
     }
 
@@ -77,7 +80,7 @@ export async function scrapeUserCourses(storageState, { signal } = {}) {
     const seenCourseIds = new Set();
     const seenInvalid = new Set();
 
-    for (const link of courseLinks) {
+    for (const link of activeCourseLinks) {
       if (signal?.aborted) throw new Error('SCRAPE_ABORTED');
       const normalized = normalizeDiscoveredCourse(link);
       if (!normalized.success && normalized.errorCode) {
