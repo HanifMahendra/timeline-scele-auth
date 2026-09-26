@@ -36,6 +36,7 @@ import { createStudyRouter, createSubjectRouter } from './study/studyRoutes.js';
 import { parseStudyLimits } from './study/studyValidation.js';
 import { RESOURCE_CATALOG } from './study/resourceCatalog.js';
 import { loadConfig } from './config.js';
+import { TaskStateError, createFirestoreTaskStateRepository, createTaskStateService } from './taskStateService.js';
 import { createMetrics } from './metrics.js';
 import { createCorsOriginValidator, createRequestIdMiddleware, createRequestTelemetryMiddleware, createSecurityHeadersMiddleware, createTimeoutMiddleware } from './httpMiddleware.js';
 import { createInMemoryRateLimiter, ipRateLimitKey, userRateLimitKey } from './rateLimit.js';
@@ -45,8 +46,14 @@ function asyncRoute(handler) {
   return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
 }
 
+// Moodle trims and lowercases usernames at login, so "Hanif" and " hanif"
+// are the same SCELE account and must map to the same Firebase uid.
+export function normalizeSceleUsername(username) {
+  return String(username || '').trim().toLowerCase();
+}
+
 export function uidForUsername(username) {
-  const hash = crypto.createHash('sha256').update(username).digest('hex').slice(0, 48);
+  const hash = crypto.createHash('sha256').update(normalizeSceleUsername(username)).digest('hex').slice(0, 48);
   return `scele_${hash}`;
 }
 
@@ -113,9 +120,10 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
       return;
     }
     try {
-      const storageState = await login(username, password, { signal: req.abortSignal });
-      const uid = uidForUsername(username);
-      await db.collection('sceleSessions').doc(uid).set({ username, storageState: encryptJson(storageState), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      const normalizedUsername = normalizeSceleUsername(username);
+      const storageState = await login(normalizedUsername, password, { signal: req.abortSignal });
+      const uid = uidForUsername(normalizedUsername);
+      await db.collection('sceleSessions').doc(uid).set({ username: normalizedUsername, storageState: encryptJson(storageState), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
       const customToken = await auth.createCustomToken(uid, { provider: 'scele' });
       res.json({ customToken });
     } catch {
@@ -157,6 +165,21 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
   app.use('/subjects', createSubjectRouter({ service: studyService, requireFirebaseUser, logger }));
   app.use('/study', createStudyRouter({ service: studyService, requireFirebaseUser, logger, planRateLimit, metrics }));
 
+  const taskStateService = dependencies.taskStateService || createTaskStateService({ repository: createFirestoreTaskStateRepository(db) });
+  const taskStateRoute = (handler) => asyncRoute(async (req, res) => {
+    try {
+      res.json(await handler(req));
+    } catch (error) {
+      if (error instanceof TaskStateError) {
+        res.status(error.statusCode).json({ error: error.code, message: error.message, requestId: req.requestId });
+        return;
+      }
+      throw error;
+    }
+  });
+  app.get('/task-state/completed', requireFirebaseUser, taskStateRoute((req) => taskStateService.getCompleted(req.user.uid)));
+  app.patch('/task-state/completed', requireFirebaseUser, taskStateRoute((req) => taskStateService.updateCompleted(req.user.uid, req.body)));
+
   app.post('/scrape', requireFirebaseUser, asyncRoute(async (req, res) => {
     const startedAt = Date.now();
     const uid = req.user.uid;
@@ -183,7 +206,8 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
       metrics.increment('scrape_runs_total', { statusGroup: result.status === 'failed' ? '5xx' : '2xx' });
       metrics.observe('scrape_duration_ms', Date.now() - startedAt, { statusGroup: result.status === 'failed' ? '5xx' : '2xx' });
       if (result.status === 'failed') metrics.increment('scrape_failures_total', { errorCode: result.error || 'SCRAPE_FAILED' });
-      res.status(result.status === 'failed' ? 502 : 200).json(result);
+      const failedStatus = result.error === 'SCELE_SESSION_EXPIRED' ? 401 : 502;
+      res.status(result.status === 'failed' ? failedStatus : 200).json(result);
     } catch (error) {
       metrics.increment('scrape_failures_total', { errorCode: error?.code || 'SCRAPE_SERVICE_ERROR' });
       if (error instanceof ScrapeControlError) {

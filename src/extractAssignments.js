@@ -1,18 +1,29 @@
 import { addActivityMetadata, extractMoodleCourseId } from './identity.js';
 
-const ACTIVITY_TYPES = new Set(['assignment', 'quiz', 'lab']);
+const ACTIVITY_TYPES = new Set(['assignment', 'quiz', 'lab', 'forum']);
 
 const LAB_PATTERN = /\b(lab|laboratorium|praktikum|praktik)\b/i;
 const QUIZ_PATTERN = /\b(quiz|kuis)\b/i;
-const ASSIGNMENT_PATTERN = /\b(tugas|assignment|penugasan|homework|hw|tp|tutorial)\b/i;
+const ASSIGNMENT_PATTERN = /\b(tugas|assignment|penugasan|homework|hw|tp|tutorial|submission|pengumpulan|worksheet|lembar\s+kerja|proyek|project|laporan|esai|essay)\b/i;
 const WEEKLY_REFLECTION_PATTERN = /\bweekly\s+reflection\b/i;
 const NON_ACTIONABLE_TITLE_PATTERN = /^(?:deskripsi\s+kuliah|informasi\s+umum|sekilas\s+(?:tentang\s+)?sda)\b/i;
 
 const IGNORED_MODULE_PATTERN = /\/mod\/(?:resource|url|page|book|folder|label|forum|glossary|choice|feedback|survey|wiki|lesson|scorm|attendance|data)\//i;
 const ACTIONABLE_RESOURCE_MODULE_PATTERN = /\/mod\/(?:resource|url|page)\//i;
-const ASSIGN_MODULE_PATTERN = /\/mod\/assign(?:ment)?\//i;
+// Workshop is Moodle's peer-assessed submission activity.
+const ASSIGN_MODULE_PATTERN = /\/mod\/(?:assign(?:ment)?|workshop)\//i;
 const QUIZ_MODULE_PATTERN = /\/mod\/quiz\//i;
-const ACTIONABLE_TEXT_PATTERN = /\b(?:tugas|assignment|penugasan|deadline|batas\s+pengumpulan|dikumpulkan\s+paling\s+lambat)\b/i;
+const ACTIONABLE_TEXT_PATTERN = /\b(?:tugas|assignment|penugasan|deadline|batas\s+pengumpulan|dikumpulkan\s+paling\s+lambat|submission|pengumpulan|submit|kumpulkan)\b/i;
+const FORUM_MODULE_PATTERN = /\/mod\/forum\//i;
+const ANNOUNCEMENT_FORUM_PATTERN = /\b(?:announcements?|pengumuman|news\s+forum)\b/i;
+// Moodle course-page module types that never represent a gradable task.
+const NON_TASK_MODTYPES = new Set([
+  'label', 'folder', 'book', 'glossary', 'choice', 'feedback', 'survey', 'wiki',
+  'lesson', 'scorm', 'attendance', 'data', 'questionnaire', 'imscp', 'lti', 'h5pactivity',
+  'bigbluebuttonbn', 'chat', 'zoom',
+]);
+// Shown only to students outside the group/grouping the activity belongs to.
+const OTHER_GROUP_RESTRICTION_PATTERN = /\b(?:you\s+belong\s+to|anda\s+(?:termasuk|anggota))\b/i;
 
 const MONTHS_ID = {
   januari: '01', februari: '02', maret: '03', april: '04',
@@ -75,7 +86,8 @@ function stripTags(html) {
 
 function cleanText(text) {
   return decodeHtmlEntities(text || '')
-    .replace(/\b(?:File|URL|Page|Folder|Forum|Book)\b\s*/gi, ' ')
+    // Moodle's module-name suffix only; "Forum Diskusi" keeps its first word.
+    .replace(/\s+(?:File|URL|Page|Folder|Forum|Book)\s*$/, ' ')
     .replace(/\b(?:Opened|Closes|Due date|Due|Deadline|To do|Mark as done|Done|Not done):?\b/gi, ' ')
     .replace(/\b(?:Available from|Submitted|Graded|Attempts allowed|Time limit):?\b[^.]*\.?/gi, ' ')
     .replace(/\s+/g, ' ').trim();
@@ -119,6 +131,7 @@ function findActivityLinks(html) {
 function detectType({ text, url, deadlineISO }) {
   const haystack = `${text || ''} ${url || ''}`;
   if (WEEKLY_REFLECTION_PATTERN.test(text || '')) return 'assignment';
+  if (FORUM_MODULE_PATTERN.test(url || '')) return 'forum';
   if (IGNORED_MODULE_PATTERN.test(url || '')) {
     if (
       ACTIONABLE_RESOURCE_MODULE_PATTERN.test(url || '') &&
@@ -152,7 +165,10 @@ function extractDeadlineText(text) {
   const numeric = normalized.match(NUMERIC_DEADLINE_RE);
   if (numeric) return `Deadline: ${numeric[1]}`;
   const dates = [...normalized.matchAll(DATE_TIME_RE)].map((m) => m[0]);
-  if (OPEN_LABEL_RE.test(normalized) && dates.length > 1) return dates[dates.length - 1];
+  if (OPEN_LABEL_RE.test(normalized)) {
+    // "Opened: X" alone is an availability date, not a deadline.
+    return dates.length > 1 ? dates[dates.length - 1] : null;
+  }
   return dates[0] || null;
 }
 
@@ -219,11 +235,49 @@ function buildItem({ block, title, url, courseName, courseUrl }) {
   );
   if (!finalTitle || finalTitle.length < 3) return null;
   if (NON_ACTIONABLE_TITLE_PATTERN.test(finalTitle)) return null;
+  if (type === 'forum' && ANNOUNCEMENT_FORUM_PATTERN.test(finalTitle)) return null;
   return {
     title: finalTitle.slice(0, 200), type, course: courseName,
     deadlineText: deadlineText || null, deadlineISO,
     url: url || courseUrl || '', rawText: rawText.slice(0, 500),
   };
+}
+
+// Returns each <li class="activity"> with its own attributes and full body,
+// balancing nested <li> (e.g. inline folder file trees) instead of stopping
+// at the first </li>.
+function findActivityBlocks(html) {
+  const blocks = [];
+  const openPattern = /<li\b([^>]*class=["'][^"']*\bactivity\b[^"']*["'][^>]*)>/gi;
+  let open;
+  while ((open = openPattern.exec(html)) !== null) {
+    const start = open.index + open[0].length;
+    const tagPattern = /<(\/?)li\b[^>]*>/gi;
+    tagPattern.lastIndex = start;
+    let depth = 1;
+    let end = html.length;
+    let tag;
+    while ((tag = tagPattern.exec(html)) !== null) {
+      depth += tag[1] ? -1 : 1;
+      if (depth === 0) { end = tag.index; break; }
+    }
+    blocks.push({ attributes: open[1], block: html.slice(start, end) });
+    openPattern.lastIndex = end;
+  }
+  return blocks;
+}
+
+function getModtype(attributes) {
+  const match = (attributes || '').match(/\bmodtype_([a-z0-9_]+)\b/i);
+  return match ? match[1].toLowerCase() : null;
+}
+
+// Restricted activities render without a link; Moodle's module id still
+// identifies them, so keep a stable activity URL.
+function moduleUrlFromAttributes(attributes, modtype) {
+  const id = (attributes || '').match(/\bid=["']module-(\d+)["']/i)?.[1];
+  if (!id || !modtype) return null;
+  return `https://scele.cs.ui.ac.id/mod/${modtype}/view.php?id=${id}`;
 }
 
 export function extractFromHtml(htmlContent, courseName, courseUrl) {
@@ -232,29 +286,34 @@ export function extractFromHtml(htmlContent, courseName, courseUrl) {
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ');
 
-  const activityPattern = /<li\b[^>]*class=["'][^"']*\bactivity\b[^"']*["'][^>]*>([\s\S]*?)<\/li>/gi;
-  let match;
-  while ((match = activityPattern.exec(normalizedHtml)) !== null) {
-    const block = match[1];
+  for (const { attributes, block: rawBlock } of findActivityBlocks(normalizedHtml)) {
+    const modtype = getModtype(attributes);
+    if (modtype && NON_TASK_MODTYPES.has(modtype)) continue;
+    if (/\bisrestricted\b/i.test(rawBlock) && OTHER_GROUP_RESTRICTION_PATTERN.test(stripTags(rawBlock))) continue;
+    // Screen-reader suffixes (" Assignment", " Quiz", " Forum") are not part of the title.
+    const block = rawBlock.replace(/<span\b[^>]*class=["'][^"']*\baccesshide\b[^"']*["'][^>]*>[\s\S]*?<\/span>/gi, ' ');
     const links = findActivityLinks(block);
-    const isWeeklyReflectionBlock = courseName === 'Sistem Interaksi' && WEEKLY_REFLECTION_PATTERN.test(stripTags(block));
+    const isWeeklyReflectionBlock = /\bsistem\s+interaksi\b/i.test(courseName || '') && WEEKLY_REFLECTION_PATTERN.test(stripTags(block));
     const usableLinks = links.filter(
       (link) =>
         !IGNORED_MODULE_PATTERN.test(link.href) ||
+        FORUM_MODULE_PATTERN.test(link.href) ||
         isWeeklyReflectionBlock ||
         isActionableResourceBlock(block, link.href)
     );
     if (links.length > 0 && usableLinks.length === 0) continue;
     const primaryLink =
       usableLinks.find((link) => ASSIGN_MODULE_PATTERN.test(link.href) || QUIZ_MODULE_PATTERN.test(link.href)) ||
+      usableLinks.find((link) => /\/mod\//i.test(link.href)) ||
       usableLinks[0];
     const item = buildItem({
       block,
       title:
+        getAttribute(block, 'data-activityname') ||
         findFirstClassText(block, 'instancename') ||
         findFirstClassText(block, 'activityname') ||
         primaryLink?.title || primaryLink?.ariaLabel,
-      url: primaryLink?.href || courseUrl,
+      url: primaryLink?.href || moduleUrlFromAttributes(attributes, modtype) || courseUrl,
       courseName, courseUrl,
     });
     if (item) items.push(item);

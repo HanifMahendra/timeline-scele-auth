@@ -10,7 +10,7 @@ import { createHttpErrorMiddleware } from '../src/httpErrorMiddleware.js';
 import { createCorsOriginValidator, createRequestIdMiddleware, createSecurityHeadersMiddleware } from '../src/httpMiddleware.js';
 import { createInMemoryRateLimiter } from '../src/rateLimit.js';
 import { createGracefulShutdown } from '../src/gracefulShutdown.js';
-import { createApplication, createReadinessChecker } from '../src/server.js';
+import { createApplication, createReadinessChecker, uidForUsername } from '../src/server.js';
 
 const testEnv = (overrides = {}) => ({
   APP_ENV: 'test',
@@ -193,4 +193,11 @@ test('graceful shutdown closes the server once and force-closes after a bounded 
   });
   assert.deepEqual(await bounded('test'), { forced: true });
   assert.equal(forced, 1);
+});
+
+test('SCELE uid ignores username case and surrounding whitespace like Moodle login', () => {
+  const uid = uidForUsername('hanif.mahendra');
+  assert.equal(uidForUsername(' Hanif.Mahendra '), uid);
+  assert.match(uid, /^scele_[0-9a-f]{48}$/);
+  assert.notEqual(uidForUsername('someone.else'), uid);
 });

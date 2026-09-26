@@ -5,6 +5,7 @@ import {
   ScrapeControlError,
 } from '../src/scrapeControl.js';
 import { createScrapeService } from '../src/scrapeService.js';
+import { sceleSessionExpiredError } from '../src/scrapeScele.js';
 
 function successfulCourse(courseId = '1') {
   return {
@@ -414,4 +415,15 @@ test('handled pipeline failure releases an asynchronous distributed lease', asyn
   });
   assert.equal(result.status, 'failed');
   assert.equal(releases, 1);
+});
+
+test('expired SCELE session is reported with a dedicated code so the user can re-login', async () => {
+  const harness = createHarness({
+    scrapeCourses: async () => { throw sceleSessionExpiredError(); },
+  });
+  const result = await harness.service({ uid: 'user-1', storageState: {}, bypassCooldown: true });
+
+  assert.equal(result.status, 'failed');
+  assert.equal(result.error, 'SCELE_SESSION_EXPIRED');
+  assert.equal(harness.writes.length, 0);
 });
