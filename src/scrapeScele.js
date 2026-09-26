@@ -87,6 +87,22 @@ async function discoverCourseLinks(page) {
     .filter((link) => link.url && link.name.length > 2);
 }
 
+// Released grades live in Moodle's user report. It is server-rendered, so a
+// plain authenticated request is enough. Grades are best-effort: a failure
+// here must never fail the deadline scrape, so it yields ''.
+async function fetchGradeReport(context, courseId) {
+  try {
+    const response = await context.request.get(
+      `https://scele.cs.ui.ac.id/grade/report/user/index.php?id=${encodeURIComponent(courseId)}`,
+      { timeout: 30000 }
+    );
+    if (!response.ok() || response.url().includes('/login/')) return '';
+    return await response.text();
+  } catch {
+    return '';
+  }
+}
+
 export async function scrapeUserCourses(storageState, { signal, now = new Date() } = {}) {
   if (signal?.aborted) throw new Error('SCRAPE_ABORTED');
   const browser = await chromium.launch({ headless: true });
@@ -148,6 +164,7 @@ export async function scrapeUserCourses(storageState, { signal, now = new Date()
           name: course.name,
           url: course.url,
           html,
+          gradeReportHtml: await fetchGradeReport(context, course.courseId),
           success: true,
         });
       } catch (err) {

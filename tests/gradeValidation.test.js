@@ -23,7 +23,28 @@ test('valid gradebook defaults to percentage, active, and uncapped bonus', () =>
     gradingScale: 'percentage',
     capFinalScoreAt100: false,
     status: 'active',
+    finalScale: 'hundred',
   });
+});
+
+test('gradebook credits, decimal scale, and letter bounds are validated', () => {
+  assert.deepEqual(
+    validateGradebookInput({ courseName: 'DDP 2', credits: 4, finalScale: 'four', letterBounds: { aMin: 3.5, cMin: 2 } }),
+    {
+      courseName: 'DDP 2',
+      gradingScale: 'points',
+      capFinalScoreAt100: false,
+      status: 'active',
+      credits: 4,
+      finalScale: 'four',
+      letterBounds: { aMin: 3.5, cMin: 2 },
+    }
+  );
+  validationCode(() => validateGradebookInput({ courseName: 'X', credits: 3.5 }), 'INVALID_INTEGER');
+  validationCode(() => validateGradebookInput({ courseName: 'X', credits: 0 }), 'NUMBER_TOO_SMALL');
+  validationCode(() => validateGradebookInput({ courseName: 'X', letterBounds: { aMin: 55, cMin: 85 } }), 'INVALID_LETTER_BOUNDS');
+  validationCode(() => validateGradebookInput({ courseName: 'X', letterBounds: { aMin: 85 } }), 'INVALID_LETTER_BOUNDS');
+  validationCode(() => validateGradebookInput({ courseName: 'X', finalScale: 'four', letterBounds: { aMin: 85, cMin: 55 } }), 'NUMBER_TOO_LARGE');
 });
 
 test('gradebook target must stay between zero and one hundred', () => {

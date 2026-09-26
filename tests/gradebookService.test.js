@@ -527,3 +527,52 @@ test('import plan uses grade validation and deterministic idempotent entity IDs'
   assert.equal(second.createdCategoryCount, 0);
   assert.equal(second.createdComponentCount, 0);
 });
+
+test('editing a SCELE-sourced score marks it manual; useSceleScore restores the SCELE grade', async () => {
+  const repository = createFakeRepository();
+  const service = createGradebookService({ repository, limits: LIMITS });
+  const gradebook = (await service.createGradebook({ uid: 'user-a', input: { courseName: 'Basis Data', gradingScale: 'points' } })).gradebook;
+  const created = (await service.createComponent({
+    uid: 'user-a', gradebookId: gradebook.id,
+    input: { name: 'Mini Quiz', scoreStatus: 'known', earnedScore: 6, maxScore: 10, weightMode: 'equal_in_category' },
+  })).component;
+  await repository.updateComponent('user-a', gradebook.id, created.id, { sceleSource: { itemId: '1', grade: 6, rangeMax: 10 }, scoreOrigin: 'scele' });
+
+  const renamed = (await service.updateComponent({ uid: 'user-a', gradebookId: gradebook.id, componentId: created.id, input: { name: 'Kuis Mini' } })).component;
+  assert.equal(renamed.scoreOrigin, 'scele', 'non-score edits keep syncing');
+
+  const resent = (await service.updateComponent({ uid: 'user-a', gradebookId: gradebook.id, componentId: created.id, input: { name: 'Kuis Mini', earnedScore: 6, maxScore: 10, scoreStatus: 'known' } })).component;
+  assert.equal(resent.scoreOrigin, 'scele', 'a form resending the unchanged score is not an override');
+
+  const edited = (await service.updateComponent({ uid: 'user-a', gradebookId: gradebook.id, componentId: created.id, input: { earnedScore: 9 } })).component;
+  assert.equal(edited.scoreOrigin, 'manual');
+  assert.equal(edited.earnedScore, 9);
+
+  const restored = (await service.updateComponent({ uid: 'user-a', gradebookId: gradebook.id, componentId: created.id, input: { useSceleScore: true } })).component;
+  assert.equal(restored.scoreOrigin, 'scele');
+  assert.equal(restored.earnedScore, 6);
+
+  const plain = (await service.createComponent({ uid: 'user-a', gradebookId: gradebook.id, input: { name: 'Manual', weightMode: 'equal_in_category' } })).component;
+  await assert.rejects(
+    service.updateComponent({ uid: 'user-a', gradebookId: gradebook.id, componentId: plain.id, input: { useSceleScore: true } }),
+    (error) => error instanceof GradebookError && error.code === 'INVALID_COMPONENT_INPUT'
+  );
+});
+
+test('gradebook result includes letter-grade targets and summaries expose credits and letters', async () => {
+  const repository = createFakeRepository();
+  const service = createGradebookService({ repository, limits: LIMITS });
+  const gradebook = (await service.createGradebook({ uid: 'user-a', input: { courseName: 'Alin', credits: 4 } })).gradebook;
+  const category = (await service.createCategory({ uid: 'user-a', gradebookId: gradebook.id, input: { name: 'UTS', weightMode: 'fixed', weight: 60, aggregation: 'simple_mean' } })).category;
+  await service.createCategory({ uid: 'user-a', gradebookId: gradebook.id, input: { name: 'UAS', weightMode: 'fixed', weight: 40, aggregation: 'simple_mean' } });
+  await service.createComponent({ uid: 'user-a', gradebookId: gradebook.id, input: { name: 'UTS', categoryId: category.id, scoreStatus: 'known', earnedScore: 80, weightMode: 'equal_in_category' } });
+
+  const detail = await service.getGradebook({ uid: 'user-a', gradebookId: gradebook.id });
+  const a = detail.result.letters.targets.find((target) => target.letter === 'A');
+  // 80 × 60% = 48 earned; A needs (85 − 48) / 40 × 100 = 92.5 on the empty UAS weight.
+  assert.equal(a.status, 'indeterminate', 'empty UAS category has no component yet');
+
+  const listed = (await service.listGradebooks({ uid: 'user-a' })).gradebooks[0];
+  assert.equal(listed.credits, 4);
+  assert.equal(listed.summary.letters.guaranteedLetter, 'D', '48 earned so far is already at least a D');
+});

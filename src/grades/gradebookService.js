@@ -3,6 +3,7 @@ import {
   calculateGradebookResult,
   calculateScenario,
 } from './gradeCalculation.js';
+import { calculateLetterSummary } from './gradeLetters.js';
 import {
   GradeValidationError,
   requireGradeDocumentId,
@@ -21,6 +22,9 @@ const GRADEBOOK_FIELDS = new Set([
   'targetScore',
   'capFinalScoreAt100',
   'status',
+  'credits',
+  'finalScale',
+  'letterBounds',
 ]);
 const CATEGORY_FIELDS = new Set([
   'name',
@@ -156,11 +160,12 @@ function sortByOrder(items) {
 }
 
 function resultForBundle(bundle) {
-  return calculateGradebookResult({
+  const result = calculateGradebookResult({
     gradebook: bundle.gradebook,
     categories: bundle.categories,
     components: bundle.components,
   });
+  return { ...result, letters: calculateLetterSummary(result, bundle.gradebook) };
 }
 
 function deterministicImportId(draftId, kind, importKey) {
@@ -478,6 +483,15 @@ export function createGradebookService({ repository, limits }) {
             unknownWeightItemCount: result.unknownWeightItemCount,
             targetStatus: result.targetStatus,
             warningCount: result.warnings.length,
+            letters: {
+              finalScale: result.letters.finalScale,
+              currentScore: result.letters.currentScore,
+              currentLetter: result.letters.currentLetter,
+              guaranteedLetter: result.letters.guaranteedLetter,
+              bestPossibleLetter: result.letters.bestPossibleLetter,
+              hasUnknownWeight: result.letters.hasUnknownWeight,
+              targets: result.letters.targets,
+            },
           },
         });
       }
@@ -636,14 +650,37 @@ export function createGradebookService({ repository, limits }) {
         'COMPONENT_NOT_FOUND',
         'Komponen'
       );
-      hasAllowedPatch(input, COMPONENT_FIELDS, 'INVALID_COMPONENT_INPUT');
+      // "useSceleScore": drop a manual override and return to SCELE's grade.
+      const { useSceleScore, ...patch } = input || {};
+      if (useSceleScore !== undefined && (useSceleScore !== true || !current.sceleSource)) {
+        throw new GradebookError('INVALID_COMPONENT_INPUT', 'Komponen ini tidak memiliki nilai SCELE.', 400);
+      }
+      if (useSceleScore) {
+        const { grade, rangeMax } = current.sceleSource;
+        const max = Number.isFinite(rangeMax) && rangeMax > 0 ? rangeMax : 100;
+        Object.assign(patch, grade === null || grade === undefined
+          ? { scoreStatus: 'pending', earnedScore: null }
+          : gradebook.gradingScale === 'points'
+            ? { scoreStatus: 'known', earnedScore: grade, maxScore: max }
+            : { scoreStatus: 'known', earnedScore: (grade / max) * 100 });
+      } else {
+        hasAllowedPatch(patch, COMPONENT_FIELDS, 'INVALID_COMPONENT_INPUT');
+      }
       const validated = validateComponentInput(
-        { ...current, ...input },
+        { ...current, ...patch },
         {
           gradingScale: gradebook.gradingScale,
           componentId,
         }
       );
+      if (current.sceleSource) {
+        // Forms resend every field; only an actual score change is an override.
+        const touchesScore = ['earnedScore', 'scoreStatus', 'maxScore'].some(
+          (field) => field in patch && (validated[field] ?? null) !== (current[field] ?? null)
+        );
+        if (useSceleScore) validated.scoreOrigin = 'scele';
+        else if (touchesScore) validated.scoreOrigin = 'manual';
+      }
       await assertComponentReferences(
         uid,
         gradebookId,

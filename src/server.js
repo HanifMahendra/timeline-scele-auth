@@ -22,6 +22,8 @@ import { parseRetentionCount } from './retention.js';
 import { createFirestoreGradebookRepository } from './grades/gradebookRepository.js';
 import { createGradebookService } from './grades/gradebookService.js';
 import { createGradeRouter } from './grades/gradeRoutes.js';
+import { createSceleGradeSync } from './grades/sceleGradeSync.js';
+import { createAcademicPlanRouter, createFirestoreAcademicProfileRepository } from './grades/academicPlan.js';
 import { parseGradeLimits } from './grades/gradeValidation.js';
 import { createFirestoreGradeImportRepository } from './grades/imports/importRepository.js';
 import { createGradeImportService } from './grades/imports/importService.js';
@@ -152,9 +154,15 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
 
   const gradebookRepository = createFirestoreGradebookRepository(db);
   const gradebookService = dependencies.gradebookService || createGradebookService({ repository: gradebookRepository, limits: gradeLimits });
+  const syncGrades = dependencies.syncGrades || createSceleGradeSync({ repository: gradebookRepository, limits: gradeLimits, logger });
   const gradeImportService = dependencies.gradeImportService || createGradeImportService({ repository: createFirestoreGradeImportRepository(db), gradebookService, limits: importLimits, logger });
   app.use('/gradebooks/:gradebookId/imports', createGradeImportRouter({ service: gradeImportService, limits: importLimits, requireFirebaseUser, logger, rateLimit: importRateLimit, metrics }));
   app.use('/gradebooks', createGradeRouter({ service: gradebookService, requireFirebaseUser, logger }));
+  app.use(createAcademicPlanRouter({
+    repository: dependencies.academicProfileRepository || createFirestoreAcademicProfileRepository(db),
+    gradebookService,
+    requireFirebaseUser,
+  }));
 
   const studyService = dependencies.studyService || createStudyService({
     subjectRepository: createFirestoreSubjectRepository(db), topicRepository: createFirestoreTopicRepository(db),
@@ -200,7 +208,7 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
         activityService: createActivityService({ repository: activityRepository, logger }), buildTimeline,
         async writeTimeline({ uid: timelineUid, timeline, runId }) {
           await db.collection('userTimelines').doc(timelineUid).set({ ...timeline, scrapedAt: FieldValue.serverTimestamp(), lastScrapeRunId: runId });
-        }, logger,
+        }, syncGrades, logger,
       });
       const result = await scrapeService({ uid, storageState, signal: req.abortSignal });
       metrics.increment('scrape_runs_total', { statusGroup: result.status === 'failed' ? '5xx' : '2xx' });

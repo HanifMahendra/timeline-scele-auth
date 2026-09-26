@@ -72,6 +72,35 @@ export function createFirestoreGradebookRepository(db) {
       return documentData(await reference.get());
     },
 
+    // Deterministic ids let SCELE grade sync stay idempotent across scrapes.
+    async createGradebookWithId(uid, gradebookId, input) {
+      const reference = gradebooksCollection(db, uid).doc(gradebookId);
+      await reference.set(
+        cleanForFirestore({
+          ...input,
+          id: gradebookId,
+          uid,
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        })
+      );
+      return documentData(await reference.get());
+    },
+
+    async createComponentWithId(uid, gradebookId, componentId, input) {
+      const reference = childCollection(db, uid, gradebookId, 'components').doc(componentId);
+      await reference.set(
+        cleanForFirestore({
+          ...input,
+          id: componentId,
+          gradebookId,
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        })
+      );
+      return documentData(await reference.get());
+    },
+
     async updateGradebook(uid, gradebookId, input) {
       const reference = gradebooksCollection(db, uid).doc(gradebookId);
       await reference.set(

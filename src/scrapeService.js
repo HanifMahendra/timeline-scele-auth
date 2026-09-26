@@ -27,6 +27,7 @@ export function createScrapeService({
   activityService,
   buildTimeline,
   writeTimeline,
+  syncGrades,
   logger = {},
 }) {
   return async function scrapeForUser({
@@ -203,6 +204,18 @@ export function createScrapeService({
         } catch (error) {
           throw new ScrapePipelineError('TIMELINE_WRITE_FAILED', error);
         }
+
+        // Released grades are a separate domain: syncing them must never
+        // turn a published timeline into a failed scrape.
+        let gradeSync;
+        if (syncGrades) {
+          try {
+            gradeSync = await syncGrades({ uid, scrapeResults: successfulResults, assignments, now });
+          } catch (error) {
+            logger.warn?.('grade_sync_failed', { runId, uidRef: uidReference(uid), error: sanitizeErrorMessage(error) });
+            gradeSync = { status: 'failed' };
+          }
+        }
         await closeRun({
           status: 'success',
           ...counts,
@@ -223,6 +236,7 @@ export function createScrapeService({
           assignments: assignments.length,
           activityDiff: activityResult.summary,
           isBootstrapRun: activityResult.isBootstrapRun,
+          ...(gradeSync ? { gradeSync } : {}),
         };
       } catch (error) {
         const errorMessage = sanitizeErrorMessage(error);

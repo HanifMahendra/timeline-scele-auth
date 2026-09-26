@@ -2,6 +2,7 @@ import { isValidActivityId } from '../identity.js';
 
 const GRADEBOOK_STATUSES = new Set(['active', 'archived']);
 const GRADING_SCALES = new Set(['percentage', 'points']);
+const FINAL_SCALES = new Set(['hundred', 'four']);
 const CATEGORY_WEIGHT_MODES = new Set(['fixed', 'derived', 'unknown']);
 const CATEGORY_AGGREGATIONS = new Set([
   'weighted_mean',
@@ -174,11 +175,47 @@ export function validateGradebookInput(input, { partial = false } = {}) {
       GRADEBOOK_STATUSES,
       partial ? undefined : 'active'
     ),
+    credits:
+      input.credits === null
+        ? null
+        : finiteNumber(input.credits, 'credits', { min: 1, max: 24, integer: true }),
+    finalScale: enumValue(
+      input.finalScale,
+      'finalScale',
+      FINAL_SCALES,
+      partial ? undefined : 'hundred'
+    ),
+    letterBounds: validateLetterBounds(input.letterBounds, input.finalScale),
   });
+  // Decimal courses score each category 0.0-4.0, i.e. points out of 4.
+  if (result.finalScale === 'four') result.gradingScale = 'points';
   if (partial && Object.keys(result).length === 0) {
     fail('INVALID_GRADEBOOK_INPUT', 'Tidak ada field gradebook yang dapat diperbarui.');
   }
   return result;
+}
+
+function validateLetterBounds(value, finalScale) {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    fail('INVALID_LETTER_BOUNDS', 'Batas huruf mutu tidak valid.', 'letterBounds');
+  }
+  // Some lecturers grade out of 110, so allow bounds slightly above the scale.
+  const max = finalScale === 'four' ? 4.4 : 110;
+  const aMin = finiteNumber(value.aMin, 'letterBounds.aMin', { min: 0, max });
+  const cMin = finiteNumber(value.cMin, 'letterBounds.cMin', { min: 0, max });
+  const dMin = finiteNumber(value.dMin, 'letterBounds.dMin', { min: 0, max });
+  if (aMin === undefined || cMin === undefined) {
+    fail('INVALID_LETTER_BOUNDS', 'Batas A dan batas C wajib diisi.', 'letterBounds');
+  }
+  if (aMin <= cMin) {
+    fail('INVALID_LETTER_BOUNDS', 'Batas A harus lebih tinggi dari batas C.', 'letterBounds');
+  }
+  if (dMin !== undefined && dMin > cMin) {
+    fail('INVALID_LETTER_BOUNDS', 'Batas D tidak boleh lebih tinggi dari batas C.', 'letterBounds');
+  }
+  return compact({ aMin, cMin, dMin });
 }
 
 export function validateCategoryInput(input, { partial = false } = {}) {
