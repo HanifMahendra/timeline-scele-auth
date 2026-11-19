@@ -130,7 +130,7 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
     try {
       const normalizedUsername = normalizeSceleUsername(username);
       const storageState = await browserPool.run(
-        () => login(normalizedUsername, password, { signal: req.abortSignal }),
+        (poolSignal) => login(normalizedUsername, password, { signal: poolSignal }),
         { signal: req.abortSignal }
       );
       const uid = uidForUsername(normalizedUsername);
@@ -223,7 +223,7 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
       const scrapeService = createScrapeService({
         gate: new DistributedScrapeGate({ localGate: localScrapeGate, repository: createFirestoreScrapeCoordinationRepository(db), cooldownSeconds, lockTtlSeconds }),
         runRepository: createFirestoreScrapeRunRepository(db, { retentionCount: scrapeRunRetentionCount }),
-        scrapeCourses: (state, options) => browserPool.run(() => scrapeCourses(state, options), { signal: options?.signal }),
+        scrapeCourses: (state, options) => browserPool.run((poolSignal) => scrapeCourses(state, { ...options, signal: poolSignal }), { signal: options?.signal }),
         extractAssignments: extractAllAssignments,
         activityService: createActivityService({ repository: activityRepository, logger }), buildTimeline,
         async writeTimeline({ uid: timelineUid, timeline, runId }) {
@@ -257,7 +257,7 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
 
   app.use((_req, res) => res.status(404).json({ error: 'ROUTE_NOT_FOUND', message: 'Endpoint tidak ditemukan.', requestId: _req.requestId }));
   app.use(createHttpErrorMiddleware(logger, metrics));
-  return { app, logger, metrics, rateLimiters: { loginRateLimit, importRateLimit, planRateLimit } };
+  return { app, logger, metrics, browserPool, rateLimiters: { loginRateLimit, importRateLimit, planRateLimit } };
 }
 
 export function startServer({ config = loadConfig(), dependencies } = {}) {
@@ -265,7 +265,12 @@ export function startServer({ config = loadConfig(), dependencies } = {}) {
   const server = runtime.app.listen(config.port, () => runtime.logger.info('service_started', { port: config.port }));
   server.requestTimeout = Math.max(config.scrapeTimeoutMs + 5_000, config.importTimeoutMs + 5_000);
   server.headersTimeout = Math.min(server.requestTimeout, 65_000);
-  const shutdown = createGracefulShutdown({ server, logger: runtime.logger, graceMs: config.shutdownGraceMs });
+  const shutdown = createGracefulShutdown({
+    server,
+    logger: runtime.logger,
+    graceMs: config.shutdownGraceMs,
+    closeResources: async () => { runtime.browserPool?.abortAll(); },
+  });
   const unregisterSignals = registerShutdownSignals({ shutdown });
   return { ...runtime, server, shutdown, unregisterSignals };
 }

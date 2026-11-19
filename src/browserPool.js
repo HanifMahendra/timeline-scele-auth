@@ -76,14 +76,40 @@ export function createBrowserPool({
     });
   }
 
+  const activeControllers = new Set();
+
   return {
     activeCount: () => active,
     queuedCount: () => queue.length,
+    abortAll() {
+      for (const controller of activeControllers) {
+        controller.abort(new Error('server_shutdown'));
+      }
+      while (queue.length > 0) {
+        const waiter = queue.shift();
+        if (waiter.settled) continue;
+        waiter.settled = true;
+        clearTimeout(waiter.timer);
+        waiter.signal?.removeEventListener('abort', waiter.onAbort);
+        waiter.reject(
+          createAppError('SERVER_SHUTTING_DOWN', 'Server sedang dimatikan.', {
+            kind: 'unavailable',
+            statusCode: 503,
+          })
+        );
+      }
+    },
     async run(fn, { signal } = {}) {
       await acquire(signal);
+      const controller = new AbortController();
+      activeControllers.add(controller);
+      const onParentAbort = () => controller.abort(signal.reason);
+      signal?.addEventListener('abort', onParentAbort, { once: true });
       try {
-        return await fn();
+        return await fn(controller.signal);
       } finally {
+        signal?.removeEventListener('abort', onParentAbort);
+        activeControllers.delete(controller);
         active = Math.max(0, active - 1);
         dispatchNext();
       }
