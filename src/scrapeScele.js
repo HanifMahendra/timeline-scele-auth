@@ -103,6 +103,23 @@ async function fetchGradeReport(context, courseId) {
   }
 }
 
+export async function isAuthenticatedScelePage(page) {
+  const currentUrl = String(page.url?.() || '');
+  if (currentUrl.includes('/login/')) return false;
+  const hasPasswordInput = await page.locator('input[name="password"]').count().catch(() => 0);
+  if (hasPasswordInput > 0) return false;
+  const hasLoginForm = await page.locator('#login').count().catch(() => 0);
+  if (hasLoginForm > 0) return false;
+
+  const hasSesskey = await page.evaluate(() => Boolean(window.M?.cfg?.sesskey)).catch(() => false);
+  if (hasSesskey) return true;
+  for (const selector of ['#page-header', '.usermenu', '[data-region="drawer"]']) {
+    const count = await page.locator(selector).count().catch(() => 0);
+    if (count > 0) return true;
+  }
+  return false;
+}
+
 export async function scrapeUserCourses(storageState, { signal, now = new Date() } = {}) {
   if (signal?.aborted) throw new Error('SCRAPE_ABORTED');
   const browser = await chromium.launch({ headless: true });
@@ -114,8 +131,7 @@ export async function scrapeUserCourses(storageState, { signal, now = new Date()
 
     await page.goto(SCELE_DASHBOARD_URL, { waitUntil: 'domcontentloaded', timeout: 30000 });
 
-    const isLoggedIn = await page.locator('#page-header').count().catch(() => 0);
-    if (isLoggedIn === 0 || page.url().includes('/login/')) {
+    if (!(await isAuthenticatedScelePage(page))) {
       throw sceleSessionExpiredError();
     }
 

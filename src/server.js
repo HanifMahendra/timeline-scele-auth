@@ -125,7 +125,7 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
       const normalizedUsername = normalizeSceleUsername(username);
       const storageState = await login(normalizedUsername, password, { signal: req.abortSignal });
       const uid = uidForUsername(normalizedUsername);
-      await db.collection('sceleSessions').doc(uid).set({ username: normalizedUsername, storageState: encryptJson(storageState), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      await db.collection('sceleSessions').doc(uid).set({ username: normalizedUsername, storageState: encryptJson(storageState), sessionStatus: 'active', expiredAt: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
       const customToken = await auth.createCustomToken(uid, { provider: 'scele' });
       res.json({ customToken });
     } catch {
@@ -196,8 +196,13 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
       res.status(404).json({ error: 'SCELE_SESSION_NOT_FOUND', message: 'Sesi SCELE tidak ditemukan. Silakan login ulang.', requestId: req.requestId });
       return;
     }
+    const sessionData = sessionDoc.data();
+    if (sessionData?.sessionStatus === 'expired') {
+      res.status(401).json({ error: 'SCELE_SESSION_EXPIRED', message: 'Sesi SCELE tidak valid atau sudah expired.', requestId: req.requestId });
+      return;
+    }
     let storageState;
-    try { storageState = decryptJson(sessionDoc.data().storageState); }
+    try { storageState = decryptJson(sessionData.storageState); }
     catch { res.status(503).json({ error: 'SCELE_SESSION_UNAVAILABLE', message: 'Sesi SCELE tidak dapat digunakan. Silakan login ulang.', requestId: req.requestId }); return; }
     try {
       const activityRepository = createFirestoreActivityRepository(db, { historyRetentionCount: activityHistoryRetentionCount });
@@ -214,6 +219,9 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
       metrics.increment('scrape_runs_total', { statusGroup: result.status === 'failed' ? '5xx' : '2xx' });
       metrics.observe('scrape_duration_ms', Date.now() - startedAt, { statusGroup: result.status === 'failed' ? '5xx' : '2xx' });
       if (result.status === 'failed') metrics.increment('scrape_failures_total', { errorCode: result.error || 'SCRAPE_FAILED' });
+      if (result.status === 'failed' && result.error === 'SCELE_SESSION_EXPIRED') {
+        await db.collection('sceleSessions').doc(uid).set({ sessionStatus: 'expired', expiredAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => undefined);
+      }
       const failedStatus = result.error === 'SCELE_SESSION_EXPIRED' ? 401 : 502;
       res.status(result.status === 'failed' ? failedStatus : 200).json(result);
     } catch (error) {
