@@ -281,12 +281,67 @@ export function createDiscordRouter({
       const snap = await db.collection('discordLinks').where('uid', '==', uid).limit(1).get();
       const linked = !snap.empty;
       const doc = linked ? snap.docs[0] : null;
+      const data = doc ? doc.data() : null;
+      const reminderHourWib = Number.isInteger(data?.reminderHourWib) && data.reminderHourWib >= 0 && data.reminderHourWib <= 23
+        ? data.reminderHourWib
+        : 7;
+      const reminderEnabled = data?.reminderEnabled !== false;
       res.json({
         configured: Boolean(publicKey),
         inviteUrl,
         linked,
-        ...(doc ? { discordUserId: doc.id, linkedAt: doc.data()?.linkedAt || null, deliveryTarget: doc.data()?.channelId ? 'channel' : 'dm' } : {}),
+        ...(doc ? {
+          discordUserId: doc.id,
+          linkedAt: data?.linkedAt || null,
+          deliveryTarget: data?.channelId ? 'channel' : 'dm',
+          reminderHourWib,
+          reminderEnabled,
+        } : {}),
       });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  router.patch('/preferences', requireFirebaseUser, async (req, res, next) => {
+    try {
+      const uid = req.user.uid;
+      const snap = await db.collection('discordLinks').where('uid', '==', uid).limit(1).get();
+      if (snap.empty) {
+        res.status(404).json({ error: 'DISCORD_NOT_LINKED', message: 'Hubungkan akun Discord terlebih dahulu.' });
+        return;
+      }
+
+      const body = req.body || {};
+      const patch = {};
+      if (body.reminderHourWib !== undefined) {
+        const hour = Number(body.reminderHourWib);
+        if (!Number.isInteger(hour) || hour < 0 || hour > 23) {
+          res.status(400).json({ error: 'INVALID_REMINDER_HOUR', message: 'Jam pengingat harus antara 0 dan 23 (WIB).' });
+          return;
+        }
+        patch.reminderHourWib = hour;
+      }
+      if (body.reminderEnabled !== undefined) {
+        if (typeof body.reminderEnabled !== 'boolean') {
+          res.status(400).json({ error: 'INVALID_REMINDER_ENABLED', message: 'Status pengingat harus berupa boolean.' });
+          return;
+        }
+        patch.reminderEnabled = body.reminderEnabled;
+      }
+
+      const doc = snap.docs[0];
+      const existing = doc.data() || {};
+      const updated = {
+        ...existing,
+        ...patch,
+        updatedAt: new Date(now()).toISOString(),
+      };
+      await db.collection('discordLinks').doc(doc.id).set(updated);
+
+      const reminderHourWib = Number.isInteger(updated.reminderHourWib) ? updated.reminderHourWib : 7;
+      const reminderEnabled = updated.reminderEnabled !== false;
+      res.json({ linked: true, reminderHourWib, reminderEnabled });
     } catch (error) {
       next(error);
     }
@@ -443,7 +498,14 @@ export function createDiscordRouter({
       }
 
       const linksSnap = await db.collection('discordLinks').get();
+      const nowMs = now();
+      const wibNow = new Date(nowMs + WIB_OFFSET_MS);
+      const currentHourWib = wibNow.getUTCHours();
+      const todayWib = wibNow.toISOString().slice(0, 10);
+      const force = Boolean(req.body?.force);
+
       let sent = 0;
+      let skipped = 0;
       let failed = 0;
 
       for (const linkDoc of linksSnap.docs) {
@@ -452,10 +514,25 @@ export function createDiscordRouter({
         const uid = linkData?.uid;
         if (!uid || !botToken) continue;
 
-        const { timelineDoc, completedIds } = await loadUserTimelineAndCompleted(uid);
-        if (!timelineDoc) continue;
+        const reminderEnabled = linkData.reminderEnabled !== false;
+        const reminderHourWib = Number.isInteger(linkData.reminderHourWib) && linkData.reminderHourWib >= 0 && linkData.reminderHourWib <= 23
+          ? linkData.reminderHourWib
+          : 7;
 
-        const message = `☀️ **Update Harian Scheduler**\n\n${formatDiscordCommandReply('summary', timelineDoc, completedIds, now())}`;
+        if (!force) {
+          if (!reminderEnabled || reminderHourWib !== currentHourWib || linkData.lastDigestDateWib === todayWib) {
+            skipped += 1;
+            continue;
+          }
+        }
+
+        const { timelineDoc, completedIds } = await loadUserTimelineAndCompleted(uid);
+        if (!timelineDoc) {
+          skipped += 1;
+          continue;
+        }
+
+        const message = `☀️ **Update Harian Scheduler**\n\n${formatDiscordCommandReply('summary', timelineDoc, completedIds, nowMs)}`;
         let delivered = false;
 
         if (linkData.channelId) {
@@ -465,12 +542,19 @@ export function createDiscordRouter({
           delivered = await sendDiscordDm(botToken, discordUserId, message, fetchImpl).catch(() => false);
         }
 
-        if (delivered) sent += 1;
-        else failed += 1;
+        if (delivered) {
+          sent += 1;
+          await db.collection('discordLinks').doc(discordUserId).set({
+            ...linkData,
+            lastDigestDateWib: todayWib,
+          }).catch(() => undefined);
+        } else {
+          failed += 1;
+        }
       }
 
-      logger.info?.('discord_daily_digest_completed', { linkedCount: linksSnap.docs.length, sent, failed });
-      res.json({ status: 'ok', linkedCount: linksSnap.docs.length, sent, failed });
+      logger.info?.('discord_daily_digest_completed', { linkedCount: linksSnap.docs.length, currentHourWib, sent, skipped, failed });
+      res.json({ status: 'ok', linkedCount: linksSnap.docs.length, currentHourWib, sent, skipped, failed });
     } catch (error) {
       next(error);
     }
