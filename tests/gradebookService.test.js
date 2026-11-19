@@ -606,3 +606,66 @@ test('AUD-08: over-limit gradebooks and components remain readable and archivabl
     (error) => error instanceof GradebookError && error.code === 'GRADEBOOK_LIMIT_REACHED'
   );
 });
+
+test('AUD-01: changing gradingScale from percentage to points is rejected when known components lack maxScore', async () => {
+  const repository = createFakeRepository();
+  const service = createGradebookService({ repository, limits: LIMITS });
+  const gradebook = await createGradebook(service, 'user-a', {
+    courseName: 'Sistem Operasi',
+    gradingScale: 'percentage',
+  });
+  const component = (await service.createComponent({
+    uid: 'user-a',
+    gradebookId: gradebook.id,
+    input: {
+      name: 'UTS',
+      weightMode: 'fixed',
+      weight: 50,
+      scoreStatus: 'known',
+      earnedScore: 85,
+    },
+  })).component;
+
+  await assert.rejects(
+    () =>
+      service.updateGradebook({
+        uid: 'user-a',
+        gradebookId: gradebook.id,
+        input: { gradingScale: 'points' },
+      }),
+    (error) =>
+      error instanceof GradebookError &&
+      error.code === 'GRADING_SCALE_CHANGE_BLOCKED' &&
+      error.statusCode === 409
+  );
+
+  // Also blocked when finalScale switches to 'four' (which forces gradingScale: 'points').
+  await assert.rejects(
+    () =>
+      service.updateGradebook({
+        uid: 'user-a',
+        gradebookId: gradebook.id,
+        input: { finalScale: 'four' },
+      }),
+    (error) =>
+      error instanceof GradebookError &&
+      error.code === 'GRADING_SCALE_CHANGE_BLOCKED' &&
+      error.statusCode === 409
+  );
+
+  // Once the component has a valid maxScore, switching to points succeeds without mutating scores.
+  await service.updateComponent({
+    uid: 'user-a',
+    gradebookId: gradebook.id,
+    componentId: component.id,
+    input: { maxScore: 100 },
+  });
+  const switched = await service.updateGradebook({
+    uid: 'user-a',
+    gradebookId: gradebook.id,
+    input: { gradingScale: 'points' },
+  });
+  assert.equal(switched.gradebook.gradingScale, 'points');
+  const result = await service.calculateResult({ uid: 'user-a', gradebookId: gradebook.id });
+  assert.equal(result.result.earnedContribution, 42.5);
+});

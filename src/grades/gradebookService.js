@@ -520,6 +520,21 @@ export function createGradebookService({ repository, limits }) {
       const current = await requireGradebook(uid, gradebookId);
       hasAllowedPatch(input, GRADEBOOK_FIELDS, 'INVALID_GRADEBOOK_INPUT');
       const validated = validateGradebookInput({ ...current, ...input });
+      if (current.gradingScale === 'percentage' && validated.gradingScale === 'points') {
+        const components = await repository.listComponents(uid, gradebookId, limits.components + 1);
+        const missingMax = components.filter(
+          (component) =>
+            component.scoreStatus === 'known' &&
+            !(typeof component.maxScore === 'number' && Number.isFinite(component.maxScore) && component.maxScore > 0)
+        );
+        if (missingMax.length > 0) {
+          throw new GradebookError(
+            'GRADING_SCALE_CHANGE_BLOCKED',
+            `Tidak dapat mengubah ke mode poin: masih ada ${missingMax.length} komponen bernilai yang belum memiliki nilai maksimum (maxScore).`,
+            409
+          );
+        }
+      }
       return {
         gradebook: publicValue(
           await repository.updateGradebook(uid, gradebookId, validated)
