@@ -45,6 +45,7 @@ import { createInMemoryRateLimiter, ipRateLimitKey, userRateLimitKey } from './r
 import { createGracefulShutdown, registerShutdownSignals } from './gracefulShutdown.js';
 import { createBrowserPool } from './browserPool.js';
 import { AppError } from './appError.js';
+import { createDiscordRouter } from './discord/discordBot.js';
 
 function asyncRoute(handler) {
   return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
@@ -89,7 +90,12 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
   app.use(cors({ credentials: false, origin: createCorsOriginValidator(config.allowedOrigins) }));
   app.use(createRequestTelemetryMiddleware({ logger, metrics }));
   app.use(createTimeoutMiddleware({ normalMs: config.requestTimeoutMs, importMs: config.importTimeoutMs, scrapeMs: config.scrapeTimeoutMs, logger }));
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({
+    limit: '1mb',
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    },
+  }));
 
   const env = config.rawEnv;
   const cooldownSeconds = parseScrapeCooldownSeconds(env.SCRAPE_COOLDOWN_SECONDS);
@@ -201,6 +207,7 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
   });
   app.get('/task-state/completed', requireFirebaseUser, taskStateRoute((req) => taskStateService.getCompleted(req.user.uid)));
   app.patch('/task-state/completed', requireFirebaseUser, taskStateRoute((req) => taskStateService.updateCompleted(req.user.uid, req.body)));
+  app.use('/bot/discord', createDiscordRouter({ db, requireFirebaseUser, env, fetchImpl: dependencies.fetch, logger }));
 
   app.post('/scrape', requireFirebaseUser, asyncRoute(async (req, res) => {
     const startedAt = Date.now();
