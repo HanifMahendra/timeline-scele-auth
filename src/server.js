@@ -134,7 +134,7 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
         { signal: req.abortSignal }
       );
       const uid = uidForUsername(normalizedUsername);
-      await db.collection('sceleSessions').doc(uid).set({ username: normalizedUsername, storageState: encryptJson(storageState), sessionStatus: 'active', expiredAt: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
+      await db.collection('sceleSessions').doc(uid).set({ username: normalizedUsername, storageState: encryptJson(storageState, { aad: uid }), sessionStatus: 'active', expiredAt: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
       const customToken = await auth.createCustomToken(uid, { provider: 'scele' });
       res.json({ customToken });
     } catch (error) {
@@ -216,7 +216,7 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
       return;
     }
     let storageState;
-    try { storageState = decryptJson(sessionData.storageState); }
+    try { storageState = decryptJson(sessionData.storageState, { aad: uid, previousKeys: dependencies.previousSessionKeys }); }
     catch { res.status(503).json({ error: 'SCELE_SESSION_UNAVAILABLE', message: 'Sesi SCELE tidak dapat digunakan. Silakan login ulang.', requestId: req.requestId }); return; }
     try {
       const activityRepository = createFirestoreActivityRepository(db, { historyRetentionCount: activityHistoryRetentionCount });
