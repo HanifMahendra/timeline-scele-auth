@@ -80,6 +80,17 @@ export function generateLinkCode(length = 6) {
   return code;
 }
 
+export function deriveAppIdFromBotToken(botToken) {
+  const firstSegment = String(botToken || '').trim().split('.')[0];
+  if (!firstSegment) return '';
+  try {
+    const decoded = Buffer.from(firstSegment, 'base64').toString('utf8').trim();
+    return /^\d{15,22}$/.test(decoded) ? decoded : '';
+  } catch {
+    return '';
+  }
+}
+
 function timingSafeBearerMatch(headerValue, expectedSecret) {
   if (!expectedSecret || typeof headerValue !== 'string') return false;
   const match = headerValue.match(/^Bearer\s+(.+)$/i);
@@ -311,9 +322,9 @@ export function createDiscordRouter({
 }) {
   const router = express.Router();
 
-  const appId = String(env.DISCORD_APP_ID || '').trim();
-  const publicKey = String(env.DISCORD_PUBLIC_KEY || '').trim();
   const botToken = String(env.DISCORD_BOT_TOKEN || '').trim();
+  const appId = String(env.DISCORD_APP_ID || '').trim() || deriveAppIdFromBotToken(botToken);
+  const publicKey = String(env.DISCORD_PUBLIC_KEY || '').trim();
   const digestSecret = String(env.DISCORD_DIGEST_SECRET || '').trim();
   const webAppUrl = String(env.WEB_APP_URL || 'https://timeline-automated-scraper.web.app').trim();
   const inviteUrl = appId
@@ -342,13 +353,14 @@ export function createDiscordRouter({
     return snap.data()?.sessionStatus !== 'expired';
   }
 
-  function runBackgroundSyncFollowup({ uid, interactionToken, targetCommand = 'summary', prefix = '✅ **Sinkronisasi SCELE selesai!**' }) {
+  function runBackgroundSyncFollowup({ uid, interactionAppId, interactionToken, targetCommand = 'summary', prefix = '✅ **Sinkronisasi SCELE selesai!**' }) {
     if (typeof triggerUserScrape !== 'function') return;
+    const effectiveAppId = appId || String(interactionAppId || '').trim();
     void (async () => {
       try {
         const outcome = await triggerUserScrape(uid);
-        if (!appId || !interactionToken) return;
-        const followupUrl = `https://discord.com/api/v10/webhooks/${encodeURIComponent(appId)}/${encodeURIComponent(String(interactionToken))}`;
+        if (!effectiveAppId || !interactionToken) return;
+        const followupUrl = `https://discord.com/api/v10/webhooks/${encodeURIComponent(effectiveAppId)}/${encodeURIComponent(String(interactionToken))}`;
         if (outcome?.error === 'SCELE_SESSION_EXPIRED' || outcome?.error === 'SCELE_SESSION_NOT_FOUND' || outcome?.error === 'SCELE_SESSION_UNAVAILABLE') {
           await fetchImpl(followupUrl, {
             method: 'POST',
@@ -377,17 +389,30 @@ export function createDiscordRouter({
     })();
   }
 
-  // Auto-register slash commands on startup in production runtime when DISCORD_APP_ID and DISCORD_BOT_TOKEN are configured.
-  if (appId && botToken && fetchImpl === fetch && env.NODE_ENV !== 'test' && env.APP_ENV !== 'test') {
-    void fetchImpl(`https://discord.com/api/v10/applications/${encodeURIComponent(appId)}/commands`, {
+  let commandsRegistered = false;
+  function ensureSlashCommandsRegistered(candidateAppId = appId) {
+    const targetAppId = candidateAppId || appId;
+    if (commandsRegistered || !targetAppId || !botToken) return;
+    if (fetchImpl !== fetch || env.NODE_ENV === 'test' || env.APP_ENV === 'test') return;
+    commandsRegistered = true;
+    void fetchImpl(`https://discord.com/api/v10/applications/${encodeURIComponent(targetAppId)}/commands`, {
       method: 'PUT',
       headers: {
         Authorization: `Bot ${botToken}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(DISCORD_SLASH_COMMANDS),
-    }).catch(() => undefined);
+    })
+      .then((res) => {
+        if (!res.ok) commandsRegistered = false;
+      })
+      .catch(() => {
+        commandsRegistered = false;
+      });
   }
+
+  // Auto-register slash commands on startup in production runtime.
+  ensureSlashCommandsRegistered();
 
   async function loadUserTimelineAndCompleted(uid) {
     const [timelineSnap, stateSnap] = await Promise.all([
@@ -404,6 +429,7 @@ export function createDiscordRouter({
   // Dashboard-authenticated endpoints for pairing a Discord account.
   router.get('/status', requireFirebaseUser, async (req, res, next) => {
     try {
+      ensureSlashCommandsRegistered();
       const uid = req.user.uid;
       const snap = await db.collection('discordLinks').where('uid', '==', uid).limit(1).get();
       const linked = !snap.empty;
@@ -521,6 +547,7 @@ export function createDiscordRouter({
       }
 
       const interaction = req.body || {};
+      ensureSlashCommandsRegistered(String(interaction.application_id || '').trim());
       // Type 1: PING
       if (interaction.type === 1) {
         res.json({ type: 1 });
@@ -639,7 +666,7 @@ export function createDiscordRouter({
         }
 
         reply('🔄 **Sinkronisasi SCELE dimulai!** Proses ini membutuhkan sekitar 30–60 detik. Hasilnya akan muncul di sini setelah selesai.');
-        runBackgroundSyncFollowup({ uid, interactionToken: interaction.token, targetCommand: 'summary' });
+        runBackgroundSyncFollowup({ uid, interactionAppId: interaction.application_id, interactionToken: interaction.token, targetCommand: 'summary' });
         return;
       }
 
@@ -678,6 +705,7 @@ export function createDiscordRouter({
       if (shouldAutoSync) {
         runBackgroundSyncFollowup({
           uid,
+          interactionAppId: interaction.application_id,
           interactionToken: interaction.token,
           targetCommand: command,
           prefix: '✅ **Auto-sync SCELE selesai! Berikut data terbaru kamu:**',

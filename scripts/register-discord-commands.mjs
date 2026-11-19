@@ -1,7 +1,7 @@
-import { DISCORD_SLASH_COMMANDS } from '../src/discord/discordBot.js';
+import { DISCORD_SLASH_COMMANDS, deriveAppIdFromBotToken } from '../src/discord/discordBot.js';
 
-const appId = String(process.env.DISCORD_APP_ID || '').trim();
 const botToken = String(process.env.DISCORD_BOT_TOKEN || '').trim();
+const appId = String(process.env.DISCORD_APP_ID || '').trim() || deriveAppIdFromBotToken(botToken);
 
 if (!appId || !botToken) {
   console.error('Missing DISCORD_APP_ID or DISCORD_BOT_TOKEN environment variables.');
