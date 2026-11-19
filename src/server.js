@@ -205,52 +205,70 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
       throw error;
     }
   });
-  app.get('/task-state/completed', requireFirebaseUser, taskStateRoute((req) => taskStateService.getCompleted(req.user.uid)));
-  app.patch('/task-state/completed', requireFirebaseUser, taskStateRoute((req) => taskStateService.updateCompleted(req.user.uid, req.body)));
-  app.use('/bot/discord', createDiscordRouter({ db, requireFirebaseUser, env, fetchImpl: dependencies.fetch, logger }));
-
-  app.post('/scrape', requireFirebaseUser, asyncRoute(async (req, res) => {
+  async function executeUserScrape(uid, { signal } = {}) {
     const startedAt = Date.now();
-    const uid = req.user.uid;
     const sessionDoc = await db.collection('sceleSessions').doc(uid).get();
     if (!sessionDoc.exists) {
-      res.status(404).json({ error: 'SCELE_SESSION_NOT_FOUND', message: 'Sesi SCELE tidak ditemukan. Silakan login ulang.', requestId: req.requestId });
-      return;
+      return { httpStatus: 404, status: 'failed', error: 'SCELE_SESSION_NOT_FOUND', message: 'Sesi SCELE tidak ditemukan. Silakan login ulang.' };
     }
     const sessionData = sessionDoc.data();
     if (sessionData?.sessionStatus === 'expired') {
-      res.status(401).json({ error: 'SCELE_SESSION_EXPIRED', message: 'Sesi SCELE tidak valid atau sudah expired.', requestId: req.requestId });
-      return;
+      return { httpStatus: 401, status: 'failed', error: 'SCELE_SESSION_EXPIRED', message: 'Sesi SCELE tidak valid atau sudah expired.' };
     }
     let storageState;
-    try { storageState = decryptJson(sessionData.storageState, { aad: uid, previousKeys: dependencies.previousSessionKeys }); }
-    catch { res.status(503).json({ error: 'SCELE_SESSION_UNAVAILABLE', message: 'Sesi SCELE tidak dapat digunakan. Silakan login ulang.', requestId: req.requestId }); return; }
     try {
-      const activityRepository = createFirestoreActivityRepository(db, { historyRetentionCount: activityHistoryRetentionCount });
-      const scrapeService = createScrapeService({
-        gate: new DistributedScrapeGate({ localGate: localScrapeGate, repository: createFirestoreScrapeCoordinationRepository(db), cooldownSeconds, lockTtlSeconds }),
-        runRepository: createFirestoreScrapeRunRepository(db, { retentionCount: scrapeRunRetentionCount }),
-        scrapeCourses: (state, options) => browserPool.run((poolSignal) => scrapeCourses(state, { ...options, signal: poolSignal }), { signal: options?.signal }),
-        extractAssignments: extractAllAssignments,
-        activityService: createActivityService({ repository: activityRepository, logger }), buildTimeline,
-        async writeTimeline({ uid: timelineUid, timeline, runId }) {
-          await db.collection('userTimelines').doc(timelineUid).set({ ...timeline, scrapedAt: FieldValue.serverTimestamp(), lastScrapeRunId: runId });
-        }, syncGrades, logger,
-      });
-      const result = await scrapeService({ uid, storageState, signal: req.abortSignal });
-      metrics.increment('scrape_runs_total', { statusGroup: result.status === 'failed' ? '5xx' : '2xx' });
-      metrics.observe('scrape_duration_ms', Date.now() - startedAt, { statusGroup: result.status === 'failed' ? '5xx' : '2xx' });
-      if (result.status === 'failed') metrics.increment('scrape_failures_total', { errorCode: result.error || 'SCRAPE_FAILED' });
-      if (result.status === 'failed' && result.error === 'SCELE_SESSION_EXPIRED') {
-        await db.collection('sceleSessions').doc(uid).set({ sessionStatus: 'expired', expiredAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => undefined);
-      }
-      const failedStatus = result.error === 'SCELE_SESSION_EXPIRED'
-        ? 401
-        : result.error === 'BROWSER_POOL_BUSY'
-          ? 503
-          : 502;
-      if (result.error === 'BROWSER_POOL_BUSY') res.set('Retry-After', '10');
-      res.status(result.status === 'failed' ? failedStatus : 200).json(result);
+      storageState = decryptJson(sessionData.storageState, { aad: uid, previousKeys: dependencies.previousSessionKeys });
+    } catch {
+      return { httpStatus: 503, status: 'failed', error: 'SCELE_SESSION_UNAVAILABLE', message: 'Sesi SCELE tidak dapat digunakan. Silakan login ulang.' };
+    }
+
+    const activityRepository = createFirestoreActivityRepository(db, { historyRetentionCount: activityHistoryRetentionCount });
+    const scrapeService = createScrapeService({
+      gate: new DistributedScrapeGate({ localGate: localScrapeGate, repository: createFirestoreScrapeCoordinationRepository(db), cooldownSeconds, lockTtlSeconds }),
+      runRepository: createFirestoreScrapeRunRepository(db, { retentionCount: scrapeRunRetentionCount }),
+      scrapeCourses: (state, options) => browserPool.run((poolSignal) => scrapeCourses(state, { ...options, signal: poolSignal }), { signal: options?.signal }),
+      extractAssignments: extractAllAssignments,
+      activityService: createActivityService({ repository: activityRepository, logger }), buildTimeline,
+      async writeTimeline({ uid: timelineUid, timeline, runId }) {
+        await db.collection('userTimelines').doc(timelineUid).set({ ...timeline, scrapedAt: FieldValue.serverTimestamp(), lastScrapeRunId: runId });
+      }, syncGrades, logger,
+    });
+    const result = await scrapeService({ uid, storageState, signal });
+    metrics.increment('scrape_runs_total', { statusGroup: result.status === 'failed' ? '5xx' : '2xx' });
+    metrics.observe('scrape_duration_ms', Date.now() - startedAt, { statusGroup: result.status === 'failed' ? '5xx' : '2xx' });
+    if (result.status === 'failed') metrics.increment('scrape_failures_total', { errorCode: result.error || 'SCRAPE_FAILED' });
+    if (result.status === 'failed' && result.error === 'SCELE_SESSION_EXPIRED') {
+      await db.collection('sceleSessions').doc(uid).set({ sessionStatus: 'expired', expiredAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => undefined);
+    }
+    const failedStatus = result.error === 'SCELE_SESSION_EXPIRED'
+      ? 401
+      : result.error === 'BROWSER_POOL_BUSY'
+        ? 503
+        : 502;
+    return {
+      ...result,
+      httpStatus: result.status === 'failed' ? failedStatus : 200,
+    };
+  }
+
+  app.get('/task-state/completed', requireFirebaseUser, taskStateRoute((req) => taskStateService.getCompleted(req.user.uid)));
+  app.patch('/task-state/completed', requireFirebaseUser, taskStateRoute((req) => taskStateService.updateCompleted(req.user.uid, req.body)));
+  app.use('/bot/discord', createDiscordRouter({
+    db,
+    requireFirebaseUser,
+    triggerUserScrape: (uid) => executeUserScrape(uid),
+    env,
+    fetchImpl: dependencies.fetch,
+    logger,
+  }));
+
+  app.post('/scrape', requireFirebaseUser, asyncRoute(async (req, res) => {
+    try {
+      const outcome = await executeUserScrape(req.user.uid, { signal: req.abortSignal });
+      const { httpStatus, ...payload } = outcome;
+      if (payload.error === 'BROWSER_POOL_BUSY') res.set('Retry-After', '10');
+      if (httpStatus >= 400 && !payload.requestId) payload.requestId = req.requestId;
+      res.status(httpStatus).json(payload);
     } catch (error) {
       metrics.increment('scrape_failures_total', { errorCode: error?.code || 'SCRAPE_SERVICE_ERROR' });
       if (error instanceof ScrapeControlError) {
