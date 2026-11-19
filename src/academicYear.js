@@ -103,6 +103,16 @@ export function courseMatchesActiveAcademicYear(
   );
 }
 
+export function normalizeSemesterLabel(value) {
+  const text = String(value || '');
+  const years = extractAcademicYears(text);
+  if (years.length === 0) return undefined;
+  const termMatch = text.match(SEMESTER_LABEL_PATTERN);
+  if (!termMatch) return undefined;
+  const term = termMatch[0].toLowerCase() === 'genap' ? 'Genap' : 'Gasal';
+  return `${term} ${years[0].label}`;
+}
+
 export function filterCoursesForActiveAcademicYear(courses, options = {}) {
   if (!Array.isArray(courses)) {
     throw new TypeError('Daftar course harus berupa array.');

@@ -69,3 +69,20 @@ test('planner reports impossible targets, already-guaranteed ones, and excluded 
   assert.equal(noTarget.status, 'no_target');
   assert.equal(noTarget.guaranteedIp, 2, 'A (4) and E (0) at 3 SKS each');
 });
+
+test('AUD-07: planner matches equivalent semester label formats without excluding current semester courses', () => {
+  const plan = planSemester({
+    now: NOW,
+    profile: { targetSemesterGpa: 3.5 },
+    gradebooks: [
+      course('Format Terbalik', 3, 90, 10, { semester: '2026/2027 Ganjil' }),
+      course('Tahun Singkat', 3, 90, 10, { semester: 'Gasal 2026/27' }),
+      course('Semester Lain', 3, 90, 10, { semester: '2026/2027 Genap' }),
+    ],
+  });
+  assert.equal(plan.semesterCredits, 6);
+  assert.deepEqual(plan.courses.map((item) => item.courseName), ['Format Terbalik', 'Tahun Singkat']);
+  assert.deepEqual(plan.excluded.map(({ courseName, reason }) => [courseName, reason]), [
+    ['Semester Lain', 'OTHER_SEMESTER'],
+  ]);
+});

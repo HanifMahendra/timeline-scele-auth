@@ -36,6 +36,8 @@ test('user grade report yields numeric grades, module links, and inaccessible ac
 test('semester label is read from the SCELE course name', () => {
   assert.equal(semesterLabel('[Reg] Basis Data (A,B) Gasal 2026/2027'), 'Gasal 2026/2027');
   assert.equal(semesterLabel('[Reg] Kursus Ganjil 2026-2027'), 'Gasal 2026/2027');
+  assert.equal(semesterLabel('[Reg] Kursus Gasal 2026/27'), 'Gasal 2026/2027');
+  assert.equal(semesterLabel('2026/2027 Ganjil'), 'Gasal 2026/2027');
   assert.equal(semesterLabel('[SP] Aljabar Linier 2026'), undefined);
 });
 

@@ -1,3 +1,4 @@
+import { normalizeSemesterLabel } from '../academicYear.js';
 import { LETTER_POINTS, letterThresholds } from './gradeLetters.js';
 
 // Semester IP/IPK planner. For every current-semester course with SKS it
@@ -81,7 +82,7 @@ export function planSemester({ gradebooks, profile = {}, now = new Date() }) {
     if (gradebook.status === 'archived') continue;
     if (!Number.isInteger(gradebook.credits) || gradebook.credits <= 0) {
       excluded.push({ gradebookId: gradebook.id, courseName: gradebook.courseName, reason: 'NO_CREDITS' });
-    } else if (gradebook.semester && gradebook.semester !== semester) {
+    } else if (gradebook.semester && (normalizeSemesterLabel(gradebook.semester) ?? gradebook.semester) !== semester) {
       excluded.push({ gradebookId: gradebook.id, courseName: gradebook.courseName, reason: 'OTHER_SEMESTER' });
     } else {
       included.push({ gradebook, options: courseOptions(gradebook) });

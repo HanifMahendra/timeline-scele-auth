@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { normalizeSemesterLabel } from '../academicYear.js';
 import { parseUserGradeReport } from './sceleGradeReport.js';
 import { validateComponentInput, validateGradebookInput } from './gradeValidation.js';
 
@@ -26,10 +27,7 @@ export function sceleComponentId(courseId, itemId) {
 }
 
 export function semesterLabel(courseName) {
-  const match = String(courseName || '').match(/\b(Gasal|Ganjil|Genap)\s+((?:19|20)\d{2})\s*[/-]\s*((?:19|20)\d{2})\b/i);
-  if (!match) return undefined;
-  const term = match[1].toLowerCase() === 'genap' ? 'Genap' : 'Gasal';
-  return `${term} ${match[2]}/${match[3]}`;
+  return normalizeSemesterLabel(courseName);
 }
 
 // Returns null when a released grade has no readable range: guessing "out of
