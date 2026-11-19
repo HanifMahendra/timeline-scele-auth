@@ -252,9 +252,32 @@ test('Discord router handles PING, pairing (/link), /today, and authenticated da
     const todayPayload = await todayRes.json();
     assert.match(todayPayload.data.content, /LK5/);
 
-    // 5. Daily digest rejects wrong token and succeeds with valid Bearer token
+    // 5. Daily digest rejects wrong token, sends at matching WIB hour, and deduplicates same day
     const unauthDigest = await fetch(`${baseUrl}/bot/discord/daily-digest`, { method: 'POST' });
     assert.equal(unauthDigest.status, 401);
+
+    // Update preferred hour to 20:00 WIB (fixedNow is 07:00 WIB -> should skip)
+    const prefRes = await fetch(`${baseUrl}/bot/discord/preferences`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reminderHourWib: 20, reminderEnabled: true }),
+    });
+    assert.equal(prefRes.status, 200);
+    assert.equal((await prefRes.json()).reminderHourWib, 20);
+
+    const skipDigest = await fetch(`${baseUrl}/bot/discord/daily-digest`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer super-secret-digest-token' },
+    });
+    assert.equal(skipDigest.status, 200);
+    assert.equal((await skipDigest.json()).sent, 0);
+
+    // Set preferred hour back to 07:00 WIB -> sends once, second call on same day skips
+    await fetch(`${baseUrl}/bot/discord/preferences`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reminderHourWib: 7 }),
+    });
 
     const okDigest = await fetch(`${baseUrl}/bot/discord/daily-digest`, {
       method: 'POST',
@@ -266,5 +289,11 @@ test('Discord router handles PING, pairing (/link), /today, and authenticated da
     assert.equal(sentMessages.length, 1);
     assert.match(sentMessages[0].body.content, /Update Harian Scheduler/);
     assert.match(sentMessages[0].body.content, /LK5/);
+
+    const secondDigest = await fetch(`${baseUrl}/bot/discord/daily-digest`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer super-secret-digest-token' },
+    });
+    assert.equal((await secondDigest.json()).sent, 0);
   });
 });
