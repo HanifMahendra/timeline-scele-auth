@@ -1,5 +1,6 @@
 import { buildCourseRunResults, sanitizeErrorMessage } from './scrapeRunData.js';
 import { uidReference } from './observability.js';
+import { attachSubmissionStatuses } from './submissionStatus.js';
 
 class ScrapePipelineError extends Error {
   constructor(code, cause) {
@@ -110,8 +111,9 @@ export function createScrapeService({
         }
 
         const successfulResults = scrapeResults.filter((result) => result.success);
-        const assignments =
+        const extractedAssignments =
           successfulResults.length > 0 ? extractAssignments(successfulResults) : [];
+        const assignments = attachSubmissionStatuses(extractedAssignments, successfulResults);
         const courseResults = buildCourseRunResults(scrapeResults, assignments);
         failureContext = {
           ...counts,

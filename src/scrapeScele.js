@@ -1,6 +1,11 @@
 import { chromium } from 'playwright';
 import { filterCoursesForActiveAcademicYear } from './academicYear.js';
 import { extractMoodleCourseId } from './identity.js';
+import {
+  extractAssignCmidsFromCourseHtml,
+  parseAssignIndexStatuses,
+  parseAssignmentSubmissionStatus,
+} from './submissionStatus.js';
 import { validateSceleUrl } from './urlValidator.js';
 
 const SCELE_DASHBOARD_URL = 'https://scele.cs.ui.ac.id/my/';
@@ -103,6 +108,56 @@ async function fetchGradeReport(context, courseId) {
   }
 }
 
+// Best-effort fetch of Moodle assignment submission statuses.
+// Tries the single course-wide `/mod/assign/index.php?id=<courseId>` table first,
+// then falls back to individual `/mod/assign/view.php?id=<cmid>` pages for any
+// unresolved assignment links (capped and concurrency-limited so scraping stays fast).
+async function fetchCourseSubmissionStatuses(context, courseId, courseHtml, { signal } = {}) {
+  const statuses = {};
+  const cmids = extractAssignCmidsFromCourseHtml(courseHtml);
+  if (cmids.length === 0) return statuses;
+
+  try {
+    const indexResponse = await context.request.get(
+      `https://scele.cs.ui.ac.id/mod/assign/index.php?id=${encodeURIComponent(courseId)}`,
+      { timeout: 15000 }
+    );
+    if (indexResponse.ok() && !indexResponse.url().includes('/login/')) {
+      const indexHtml = await indexResponse.text();
+      Object.assign(statuses, parseAssignIndexStatuses(indexHtml));
+    }
+  } catch {
+    // Fall through to individual assignment view fallback.
+  }
+
+  const unresolved = cmids.filter((cmid) => !statuses[cmid]).slice(0, 15);
+  const concurrency = 3;
+  for (let i = 0; i < unresolved.length; i += concurrency) {
+    if (signal?.aborted) break;
+    const batch = unresolved.slice(i, i + concurrency);
+    await Promise.all(
+      batch.map(async (cmid) => {
+        try {
+          const response = await context.request.get(
+            `https://scele.cs.ui.ac.id/mod/assign/view.php?id=${encodeURIComponent(cmid)}`,
+            { timeout: 12000 }
+          );
+          if (!response.ok() || response.url().includes('/login/')) return;
+          const viewHtml = await response.text();
+          const parsed = parseAssignmentSubmissionStatus(viewHtml);
+          if (parsed.submissionStatus !== 'unknown') {
+            statuses[cmid] = parsed;
+          }
+        } catch {
+          // Best-effort: never fail the course scrape on a single assignment status lookup.
+        }
+      })
+    );
+  }
+
+  return statuses;
+}
+
 export async function isAuthenticatedScelePage(page) {
   const currentUrl = String(page.url?.() || '');
   if (currentUrl.includes('/login/')) return false;
@@ -175,12 +230,17 @@ export async function scrapeUserCourses(storageState, { signal, now = new Date()
           throw new Error('Course navigation left the authenticated SCELE course page.');
         }
         const html = await coursePage.content();
+        const [gradeReportHtml, submissionStatuses] = await Promise.all([
+          fetchGradeReport(context, course.courseId),
+          fetchCourseSubmissionStatuses(context, course.courseId, html, { signal }),
+        ]);
         results.push({
           courseId: course.courseId,
           name: course.name,
           url: course.url,
           html,
-          gradeReportHtml: await fetchGradeReport(context, course.courseId),
+          gradeReportHtml,
+          submissionStatuses,
           success: true,
         });
       } catch (err) {
