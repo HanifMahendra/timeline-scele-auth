@@ -148,6 +148,29 @@ test('rate limiter has isolated keys, structured retry, Retry-After metadata, an
   now += 11_000; assert.equal(await invoke('a'), undefined);
 });
 
+test('AUD-05: rate limiter sweeps expired buckets and bounds map size', async () => {
+  let now = 1_000;
+  const limiter = createInMemoryRateLimiter({
+    limit: 2,
+    windowMs: 10_000,
+    maxBuckets: 5,
+    key: (req) => req.ip,
+    clock: () => now,
+  });
+  const invoke = (ip) => new Promise((resolve) => limiter({ ip }, {}, (error) => resolve(error)));
+  for (let i = 0; i < 5; i += 1) assert.equal(await invoke(`10.0.0.${i}`), undefined);
+  assert.equal(limiter.size(), 5);
+
+  // Advance past window and add a new key: expired buckets should be swept.
+  now += 11_000;
+  assert.equal(await invoke('10.0.0.99'), undefined);
+  assert.equal(limiter.size(), 1);
+
+  // Bursting beyond maxBuckets within the same window stays bounded.
+  for (let i = 0; i < 12; i += 1) await invoke(`192.168.1.${i}`);
+  assert.ok(limiter.size() <= 5, `expected bounded bucket size <= 5, got ${limiter.size()}`);
+});
+
 test('rate-limit error is serialized with Retry-After and request ID', async (t) => {
   const limiter = createInMemoryRateLimiter({ limit: 1, windowMs: 10_000, key: () => 'same', clock: () => 1_000 });
   const app = express(); app.use((req, _res, next) => { req.requestId = 'req_rate'; next(); });
