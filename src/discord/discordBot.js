@@ -353,35 +353,75 @@ export function createDiscordRouter({
     return snap.data()?.sessionStatus !== 'expired';
   }
 
+  async function deliverInteractionUpdate({ effectiveAppId, interactionToken, content, components }) {
+    if (!effectiveAppId || !interactionToken) return false;
+    const baseWebhookUrl = `https://discord.com/api/v10/webhooks/${encodeURIComponent(effectiveAppId)}/${encodeURIComponent(String(interactionToken))}`;
+    try {
+      const patchRes = await fetchImpl(`${baseWebhookUrl}/messages/@original`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          content,
+          components: components || [],
+        }),
+      });
+      if (patchRes?.ok) return true;
+    } catch {
+      // Fall through to POST follow-up.
+    }
+
+    try {
+      const postRes = await fetchImpl(baseWebhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          content,
+          flags: EPHEMERAL_FLAG,
+          ...(components ? { components } : {}),
+        }),
+      });
+      return Boolean(postRes?.ok);
+    } catch {
+      return false;
+    }
+  }
+
   function runBackgroundSyncFollowup({ uid, interactionAppId, interactionToken, targetCommand = 'summary', prefix = '✅ **Sinkronisasi SCELE selesai!**' }) {
     if (typeof triggerUserScrape !== 'function') return;
     const effectiveAppId = appId || String(interactionAppId || '').trim();
     void (async () => {
+      let outcome = null;
+      let thrownError = null;
       try {
-        const outcome = await triggerUserScrape(uid);
-        if (!effectiveAppId || !interactionToken) return;
-        const followupUrl = `https://discord.com/api/v10/webhooks/${encodeURIComponent(effectiveAppId)}/${encodeURIComponent(String(interactionToken))}`;
-        if (outcome?.error === 'SCELE_SESSION_EXPIRED' || outcome?.error === 'SCELE_SESSION_NOT_FOUND' || outcome?.error === 'SCELE_SESSION_UNAVAILABLE') {
-          await fetchImpl(followupUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              content: '⚠️ Sesi SCELE kamu ternyata sudah habis di server SCELE. Klik tombol di bawah untuk login ulang di web:',
-              flags: EPHEMERAL_FLAG,
-              components: loginButtonComponents('Login Ulang di Scheduler Web'),
-            }),
+        outcome = await triggerUserScrape(uid);
+      } catch (err) {
+        thrownError = err;
+      }
+
+      try {
+        const errCode = outcome?.error || thrownError?.code || '';
+        if (errCode === 'SCELE_SESSION_EXPIRED' || errCode === 'SCELE_SESSION_NOT_FOUND' || errCode === 'SCELE_SESSION_UNAVAILABLE') {
+          await deliverInteractionUpdate({
+            effectiveAppId,
+            interactionToken,
+            content: '⚠️ Sesi SCELE kamu ternyata sudah habis di server SCELE. Klik tombol di bawah untuk login ulang di web:',
+            components: loginButtonComponents('Login Ulang di Scheduler Web'),
           });
           return;
         }
-        if (outcome?.status === 'failed') return;
+
         const { timelineDoc, completedIds } = await loadUserTimelineAndCompleted(uid);
-        await fetchImpl(followupUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            content: `${prefix}\n\n${formatDiscordCommandReply(targetCommand, timelineDoc, completedIds, now(), { sessionActive: true, showSyncHint: false })}`,
-            flags: EPHEMERAL_FLAG,
-          }),
+        let heading = prefix;
+        if (errCode === 'SCRAPE_COOLDOWN_ACTIVE' || errCode === 'SCRAPE_IN_PROGRESS' || errCode === 'SCRAPE_LOCKED') {
+          heading = '✅ **Data sudah terbaru (baru saja disinkronkan):**';
+        } else if (outcome?.status === 'failed' || thrownError) {
+          heading = '⚠️ **Sinkronisasi ke SCELE sedang sibuk/gagal, menampilkan data terakhir yang tersimpan:**';
+        }
+
+        await deliverInteractionUpdate({
+          effectiveAppId,
+          interactionToken,
+          content: `${heading}\n\n${formatDiscordCommandReply(targetCommand, timelineDoc, completedIds, now(), { sessionActive: true, showSyncHint: false })}`,
         });
       } catch {
         // Best-effort background follow-up.
