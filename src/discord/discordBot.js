@@ -3,6 +3,7 @@ import express from 'express';
 
 const WIB_OFFSET_MS = 7 * 60 * 60 * 1000;
 const ANCIENT_OVERDUE_MS = 14 * 24 * 60 * 60 * 1000;
+const AUTO_SYNC_STALE_MS = 60 * 60 * 1000; // 1 hour
 const LINK_CODE_TTL_MS = 10 * 60 * 1000;
 const LINK_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const EPHEMERAL_FLAG = 64;
@@ -17,6 +18,8 @@ export const DISCORD_SLASH_COMMANDS = [
   { name: 'upcoming', description: 'Lihat tugas SCELE yang akan datang' },
   { name: 'overdue', description: 'Lihat tugas SCELE yang terlambat dan belum selesai' },
   { name: 'summary', description: 'Ringkasan lengkap deadline SCELE kamu' },
+  { name: 'sync', description: 'Sinkronkan tugas terbaru langsung dari SCELE' },
+  { name: 'login', description: 'Buka halaman login Scheduler Web untuk memperbarui sesi SCELE' },
   {
     name: 'link',
     description: 'Hubungkan akun Discord ini dengan Scheduler menggunakan kode dari dashboard',
@@ -111,6 +114,41 @@ function formatWibDeadline(deadlineISO) {
   return `${day} ${month}, ${time} WIB`;
 }
 
+export function resolveTimelineSyncedAtMs(timelineDoc) {
+  if (!timelineDoc || typeof timelineDoc !== 'object') return null;
+  for (const candidate of [timelineDoc.scrapedAt, timelineDoc.syncedAt, timelineDoc.updatedAt]) {
+    if (!candidate) continue;
+    if (typeof candidate.toDate === 'function') {
+      const ms = candidate.toDate().getTime();
+      if (Number.isFinite(ms)) return ms;
+    }
+    if (typeof candidate === 'object' && typeof candidate._seconds === 'number') {
+      return candidate._seconds * 1000;
+    }
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) return candidate;
+    if (typeof candidate === 'string') {
+      const ms = Date.parse(candidate);
+      if (Number.isFinite(ms)) return ms;
+    }
+  }
+  return null;
+}
+
+export function formatSyncAgeWib(syncedAtMs, nowMs = Date.now()) {
+  if (!Number.isFinite(syncedAtMs)) return 'belum tercatat';
+  const diffMs = Math.max(0, nowMs - syncedAtMs);
+  const diffMin = Math.floor(diffMs / 60_000);
+  const wib = new Date(syncedAtMs + WIB_OFFSET_MS);
+  const timeStr = `${wib.getUTCDate()} ${BULAN_ID[wib.getUTCMonth()]} ${wib.toISOString().slice(11, 16)} WIB`;
+
+  if (diffMin < 1) return `baru saja (${timeStr})`;
+  if (diffMin < 60) return `${diffMin} menit lalu (${timeStr})`;
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return `${diffHours} jam lalu (${timeStr})`;
+  const diffDays = Math.floor(diffHours / 24);
+  return `${diffDays} hari lalu (${timeStr})`;
+}
+
 export function classifyTimelineTasks(timelineDoc, completedIds = [], nowMs = Date.now()) {
   const completedSet = new Set(Array.isArray(completedIds) ? completedIds : []);
   const raw = [
@@ -168,52 +206,70 @@ function formatTaskLine(task) {
   return `• ${label}${draftTag} — ${course} (${deadline})`;
 }
 
-export function formatDiscordCommandReply(command, timelineDoc, completedIds = [], nowMs = Date.now()) {
+export function formatDiscordCommandReply(command, timelineDoc, completedIds = [], nowMs = Date.now(), meta = {}) {
   if (!timelineDoc) {
-    return 'Belum ada data timeline tersimpan. Buka dashboard Scheduler dan klik **Sinkronkan** terlebih dahulu.';
+    return 'Belum ada data timeline tersimpan. Klik tombol di bawah untuk login di **Scheduler Web** atau jalankan `/sync`.';
   }
 
   const { today, upcoming, overdue } = classifyTimelineTasks(timelineDoc, completedIds, nowMs);
+  let body = '';
 
   if (command === 'today') {
-    if (today.length === 0) return '✅ **Hari ini aman!** Tidak ada tugas yang jatuh tempo hari ini.';
-    const lines = today.slice(0, 12).map(formatTaskLine);
-    return `📌 **Deadline Hari Ini (${today.length})**\n${lines.join('\n')}`.slice(0, 1950);
+    if (today.length === 0) {
+      body = '✅ **Hari ini aman!** Tidak ada tugas yang jatuh tempo hari ini.';
+    } else {
+      const lines = today.slice(0, 12).map(formatTaskLine);
+      body = `📌 **Deadline Hari Ini (${today.length})**\n${lines.join('\n')}`;
+    }
+  } else if (command === 'overdue') {
+    if (overdue.length === 0) {
+      body = '✅ **Tidak ada tugas terlambat** dalam 14 hari terakhir.';
+    } else {
+      const lines = overdue.slice(0, 12).map(formatTaskLine);
+      body = `⚠️ **Tugas Terlambat (${overdue.length})**\n${lines.join('\n')}`;
+    }
+  } else if (command === 'upcoming') {
+    if (upcoming.length === 0) {
+      body = '📭 Tidak ada tugas mendatang yang tercatat di SCELE.';
+    } else {
+      const lines = upcoming.slice(0, 12).map(formatTaskLine);
+      const more = upcoming.length > 12 ? `\n…dan ${upcoming.length - 12} tugas lainnya di dashboard.` : '';
+      body = `🗓️ **Tugas Mendatang (${upcoming.length})**\n${lines.join('\n')}${more}`;
+    }
+  } else {
+    const sections = [];
+    sections.push(
+      `📊 **Ringkasan Timeline SCELE** — Hari ini: **${today.length}** · Mendatang: **${upcoming.length}** · Terlambat: **${overdue.length}**`
+    );
+
+    if (today.length > 0) {
+      sections.push(`📌 **Hari Ini**\n${today.slice(0, 6).map(formatTaskLine).join('\n')}`);
+    }
+    if (overdue.length > 0) {
+      sections.push(`⚠️ **Terlambat (belum selesai)**\n${overdue.slice(0, 5).map(formatTaskLine).join('\n')}`);
+    }
+    if (upcoming.length > 0) {
+      sections.push(`🗓️ **Mendatang Terdekat**\n${upcoming.slice(0, 5).map(formatTaskLine).join('\n')}`);
+    }
+    if (today.length === 0 && overdue.length === 0 && upcoming.length === 0) {
+      sections.push('✅ Semua tugas aktif sudah beres!');
+    }
+    body = sections.join('\n\n');
   }
 
-  if (command === 'overdue') {
-    if (overdue.length === 0) return '✅ **Tidak ada tugas terlambat** dalam 14 hari terakhir.';
-    const lines = overdue.slice(0, 12).map(formatTaskLine);
-    return `⚠️ **Tugas Terlambat (${overdue.length})**\n${lines.join('\n')}`.slice(0, 1950);
+  const syncedAtMs = resolveTimelineSyncedAtMs(timelineDoc);
+  const syncAge = formatSyncAgeWib(syncedAtMs, nowMs);
+  let footer = `\n\n🕒 *Terakhir sinkron: ${syncAge}*`;
+
+  if (meta.autoSyncing) {
+    footer += `\n🔄 *Data sudah >1 jam — otomatis menyinkronkan pembaruan dari SCELE di latar belakang…*`;
+  } else if (meta.sessionActive === false) {
+    footer += `\n⚠️ *Sesi SCELE sudah berakhir — klik tombol di bawah untuk login ulang agar tugas baru tetap terdeteksi.*`;
+  } else if (meta.showSyncHint !== false) {
+    footer += ` · *Ketik \`/sync\` untuk perbarui sekarang*`;
   }
 
-  if (command === 'upcoming') {
-    if (upcoming.length === 0) return '📭 Tidak ada tugas mendatang yang tercatat di SCELE.';
-    const lines = upcoming.slice(0, 12).map(formatTaskLine);
-    const more = upcoming.length > 12 ? `\n…dan ${upcoming.length - 12} tugas lainnya di dashboard.` : '';
-    return `🗓️ **Tugas Mendatang (${upcoming.length})**\n${lines.join('\n')}${more}`.slice(0, 1950);
-  }
-
-  // Default: 'summary' / daily digest
-  const sections = [];
-  sections.push(
-    `📊 **Ringkasan Timeline SCELE** — Hari ini: **${today.length}** · Mendatang: **${upcoming.length}** · Terlambat: **${overdue.length}**`
-  );
-
-  if (today.length > 0) {
-    sections.push(`📌 **Hari Ini**\n${today.slice(0, 6).map(formatTaskLine).join('\n')}`);
-  }
-  if (overdue.length > 0) {
-    sections.push(`⚠️ **Terlambat (belum selesai)**\n${overdue.slice(0, 5).map(formatTaskLine).join('\n')}`);
-  }
-  if (upcoming.length > 0) {
-    sections.push(`🗓️ **Mendatang Terdekat**\n${upcoming.slice(0, 5).map(formatTaskLine).join('\n')}`);
-  }
-  if (today.length === 0 && overdue.length === 0 && upcoming.length === 0) {
-    sections.push('✅ Semua tugas aktif sudah beres!');
-  }
-
-  return sections.join('\n\n').slice(0, 1950);
+  return `${body.slice(0, 1950 - footer.length)}${footer}`;
 }
 
 async function sendDiscordChannelMessage(botToken, channelId, content, fetchImpl = fetch) {
@@ -247,6 +303,7 @@ async function sendDiscordDm(botToken, discordUserId, content, fetchImpl = fetch
 export function createDiscordRouter({
   db,
   requireFirebaseUser,
+  triggerUserScrape,
   env = process.env,
   fetchImpl = fetch,
   now = () => Date.now(),
@@ -258,9 +315,79 @@ export function createDiscordRouter({
   const publicKey = String(env.DISCORD_PUBLIC_KEY || '').trim();
   const botToken = String(env.DISCORD_BOT_TOKEN || '').trim();
   const digestSecret = String(env.DISCORD_DIGEST_SECRET || '').trim();
+  const webAppUrl = String(env.WEB_APP_URL || 'https://timeline-automated-scraper.web.app').trim();
   const inviteUrl = appId
     ? `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(appId)}&scope=bot%20applications.commands&permissions=2048`
     : null;
+
+  function loginButtonComponents(label = 'Buka & Login di Scheduler Web') {
+    return [
+      {
+        type: 1,
+        components: [
+          {
+            type: 2,
+            style: 5,
+            label,
+            url: webAppUrl,
+          },
+        ],
+      },
+    ];
+  }
+
+  async function isSceleSessionActive(uid) {
+    const snap = await db.collection('sceleSessions').doc(uid).get();
+    if (!snap.exists) return false;
+    return snap.data()?.sessionStatus !== 'expired';
+  }
+
+  function runBackgroundSyncFollowup({ uid, interactionToken, targetCommand = 'summary', prefix = '✅ **Sinkronisasi SCELE selesai!**' }) {
+    if (typeof triggerUserScrape !== 'function') return;
+    void (async () => {
+      try {
+        const outcome = await triggerUserScrape(uid);
+        if (!appId || !interactionToken) return;
+        const followupUrl = `https://discord.com/api/v10/webhooks/${encodeURIComponent(appId)}/${encodeURIComponent(String(interactionToken))}`;
+        if (outcome?.error === 'SCELE_SESSION_EXPIRED' || outcome?.error === 'SCELE_SESSION_NOT_FOUND' || outcome?.error === 'SCELE_SESSION_UNAVAILABLE') {
+          await fetchImpl(followupUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              content: '⚠️ Sesi SCELE kamu ternyata sudah habis di server SCELE. Klik tombol di bawah untuk login ulang di web:',
+              flags: EPHEMERAL_FLAG,
+              components: loginButtonComponents('Login Ulang di Scheduler Web'),
+            }),
+          });
+          return;
+        }
+        if (outcome?.status === 'failed') return;
+        const { timelineDoc, completedIds } = await loadUserTimelineAndCompleted(uid);
+        await fetchImpl(followupUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            content: `${prefix}\n\n${formatDiscordCommandReply(targetCommand, timelineDoc, completedIds, now(), { sessionActive: true, showSyncHint: false })}`,
+            flags: EPHEMERAL_FLAG,
+          }),
+        });
+      } catch {
+        // Best-effort background follow-up.
+      }
+    })();
+  }
+
+  // Auto-register slash commands on startup in production runtime when DISCORD_APP_ID and DISCORD_BOT_TOKEN are configured.
+  if (appId && botToken && fetchImpl === fetch && env.NODE_ENV !== 'test' && env.APP_ENV !== 'test') {
+    void fetchImpl(`https://discord.com/api/v10/applications/${encodeURIComponent(appId)}/commands`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bot ${botToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(DISCORD_SLASH_COMMANDS),
+    }).catch(() => undefined);
+  }
 
   async function loadUserTimelineAndCompleted(uid) {
     const [timelineSnap, stateSnap] = await Promise.all([
@@ -408,13 +535,37 @@ export function createDiscordRouter({
 
       const command = String(interaction.data?.name || '').toLowerCase();
       const discordUserId = String(interaction.member?.user?.id || interaction.user?.id || '').trim();
-      const reply = (content) => res.json({
+      const reply = (content, components) => res.json({
         type: 4, // CHANNEL_MESSAGE_WITH_SOURCE
-        data: { content, flags: EPHEMERAL_FLAG },
+        data: {
+          content,
+          flags: EPHEMERAL_FLAG,
+          ...(components ? { components } : {}),
+        },
       });
 
       if (!discordUserId) {
         reply('Tidak dapat mengenali akun Discord kamu.');
+        return;
+      }
+
+      if (command === 'login') {
+        const linkSnap = await db.collection('discordLinks').doc(discordUserId).get();
+        const uid = linkSnap.exists ? linkSnap.data()?.uid : null;
+        if (!uid) {
+          reply(
+            `🔗 Klik tombol di bawah untuk login di **Scheduler Web**, lalu buka menu **Bot Discord** di navbar untuk mengambil kode \`/link\`.`,
+            loginButtonComponents('Login di Scheduler Web')
+          );
+          return;
+        }
+        const active = await isSceleSessionActive(uid);
+        reply(
+          active
+            ? '✅ Sesi SCELE kamu saat ini **masih aktif**. Klik tombol di bawah jika ingin membuka dashboard atau login ulang:'
+            : '⚠️ Sesi SCELE kamu sudah **berakhir / logout**. Klik tombol di bawah untuk login kembali agar tugas terbaru dapat disinkronkan:',
+          loginButtonComponents(active ? 'Buka Scheduler Web' : 'Login Kembali di Scheduler Web')
+        );
         return;
       }
 
@@ -467,19 +618,71 @@ export function createDiscordRouter({
         return;
       }
 
+      if (command === 'sync') {
+        const linkSnap = await db.collection('discordLinks').doc(discordUserId).get();
+        const uid = linkSnap.exists ? linkSnap.data()?.uid : null;
+        if (!uid) {
+          reply(
+            'Akun Discord ini belum terhubung ke Scheduler. Login di web terlebih dahulu lalu jalankan `/link code:XXXXXX`.',
+            loginButtonComponents('Login di Scheduler Web')
+          );
+          return;
+        }
+
+        const active = await isSceleSessionActive(uid);
+        if (!active || typeof triggerUserScrape !== 'function') {
+          reply(
+            '⚠️ Sesi SCELE kamu belum aktif atau sudah kedaluwarsa (misalnya karena sudah logout). Klik tombol di bawah untuk login di web:',
+            loginButtonComponents('Login di Scheduler Web')
+          );
+          return;
+        }
+
+        reply('🔄 **Sinkronisasi SCELE dimulai!** Proses ini membutuhkan sekitar 30–60 detik. Hasilnya akan muncul di sini setelah selesai.');
+        runBackgroundSyncFollowup({ uid, interactionToken: interaction.token, targetCommand: 'summary' });
+        return;
+      }
+
       if (!['today', 'upcoming', 'overdue', 'summary'].includes(command)) {
-        reply('Perintah tidak dikenali. Gunakan `/today`, `/upcoming`, `/overdue`, `/summary`, `/setchannel`, atau `/link`.');
+        reply('Perintah tidak dikenali. Gunakan `/today`, `/upcoming`, `/overdue`, `/summary`, `/sync`, `/login`, `/setchannel`, atau `/link`.');
         return;
       }
 
       const linkSnap = await db.collection('discordLinks').doc(discordUserId).get();
       if (!linkSnap.exists || !linkSnap.data()?.uid) {
-        reply('Akun Discord ini belum terhubung ke Scheduler. Buka **Pengaturan Profil → Bot Discord** di dashboard untuk membuat kode, lalu jalankan `/link code:XXXXXX`.');
+        reply(
+          'Akun Discord ini belum terhubung ke Scheduler. Buka menu **Bot Discord** di dashboard untuk membuat kode, lalu jalankan `/link code:XXXXXX`.',
+          loginButtonComponents('Buka Scheduler Web')
+        );
         return;
       }
 
-      const { timelineDoc, completedIds } = await loadUserTimelineAndCompleted(linkSnap.data().uid);
-      reply(formatDiscordCommandReply(command, timelineDoc, completedIds, now()));
+      const uid = linkSnap.data().uid;
+      const [{ timelineDoc, completedIds }, sessionActive] = await Promise.all([
+        loadUserTimelineAndCompleted(uid),
+        isSceleSessionActive(uid),
+      ]);
+
+      const syncedAtMs = resolveTimelineSyncedAtMs(timelineDoc);
+      const isStale = !syncedAtMs || now() - syncedAtMs >= AUTO_SYNC_STALE_MS;
+      const shouldAutoSync = sessionActive && isStale && typeof triggerUserScrape === 'function';
+
+      reply(
+        formatDiscordCommandReply(command, timelineDoc, completedIds, now(), {
+          sessionActive,
+          autoSyncing: shouldAutoSync,
+        }),
+        sessionActive ? undefined : loginButtonComponents('Login Kembali di Scheduler Web')
+      );
+
+      if (shouldAutoSync) {
+        runBackgroundSyncFollowup({
+          uid,
+          interactionToken: interaction.token,
+          targetCommand: command,
+          prefix: '✅ **Auto-sync SCELE selesai! Berikut data terbaru kamu:**',
+        });
+      }
     } catch (error) {
       next(error);
     }
@@ -526,13 +729,21 @@ export function createDiscordRouter({
           }
         }
 
+        let sessionActive = await isSceleSessionActive(uid);
+        if (sessionActive && typeof triggerUserScrape === 'function') {
+          const outcome = await triggerUserScrape(uid).catch(() => null);
+          if (outcome?.error === 'SCELE_SESSION_EXPIRED' || outcome?.error === 'SCELE_SESSION_NOT_FOUND' || outcome?.error === 'SCELE_SESSION_UNAVAILABLE') {
+            sessionActive = false;
+          }
+        }
+
         const { timelineDoc, completedIds } = await loadUserTimelineAndCompleted(uid);
         if (!timelineDoc) {
           skipped += 1;
           continue;
         }
 
-        const message = `☀️ **Update Harian Scheduler**\n\n${formatDiscordCommandReply('summary', timelineDoc, completedIds, nowMs)}`;
+        const message = `☀️ **Update Harian Scheduler**\n\n${formatDiscordCommandReply('summary', timelineDoc, completedIds, nowMs, { sessionActive, showSyncHint: false })}`.slice(0, 1950);
         let delivered = false;
 
         if (linkData.channelId) {

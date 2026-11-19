@@ -251,6 +251,48 @@ test('Discord router handles PING, pairing (/link), /today, and authenticated da
     assert.equal(todayRes.status, 200);
     const todayPayload = await todayRes.json();
     assert.match(todayPayload.data.content, /LK5/);
+    assert.match(todayPayload.data.content, /Terakhir sinkron:/);
+    // Because no sceleSessions doc exists yet, /today proactively warns & attaches the Login button!
+    assert.match(todayPayload.data.content, /Sesi SCELE sudah berakhir/);
+    assert.equal(todayPayload.data.components?.[0]?.components?.[0]?.url, 'https://timeline-automated-scraper.web.app');
+
+    // 4b. /login and /sync return redirect button to Scheduler Web when session is missing/logged out
+    const loginBody = JSON.stringify({
+      type: 2,
+      user: { id: 'discord-user-42' },
+      data: { name: 'login' },
+    });
+    const loginRes = await fetch(`${baseUrl}/bot/discord/interactions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Signature-Timestamp': '1763500004',
+        'X-Signature-Ed25519': signBody(privateKey, '1763500004', loginBody),
+      },
+      body: loginBody,
+    });
+    assert.equal(loginRes.status, 200);
+    const loginPayload = await loginRes.json();
+    assert.equal(loginPayload.data.components?.[0]?.components?.[0]?.url, 'https://timeline-automated-scraper.web.app');
+
+    const syncBody = JSON.stringify({
+      type: 2,
+      user: { id: 'discord-user-42' },
+      data: { name: 'sync' },
+    });
+    const syncRes = await fetch(`${baseUrl}/bot/discord/interactions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Signature-Timestamp': '1763500005',
+        'X-Signature-Ed25519': signBody(privateKey, '1763500005', syncBody),
+      },
+      body: syncBody,
+    });
+    assert.equal(syncRes.status, 200);
+    const syncPayload = await syncRes.json();
+    assert.match(syncPayload.data.content, /belum aktif atau sudah kedaluwarsa/);
+    assert.equal(syncPayload.data.components?.[0]?.components?.[0]?.url, 'https://timeline-automated-scraper.web.app');
 
     // 5. Daily digest rejects wrong token, sends at matching WIB hour, and deduplicates same day
     const unauthDigest = await fetch(`${baseUrl}/bot/discord/daily-digest`, { method: 'POST' });
