@@ -223,6 +223,8 @@ export function loadConfig(env = process.env) {
     importRateLimit: integer(env, 'IMPORT_UPLOAD_RATE_LIMIT', 10, 1, 100),
     planRateLimit: integer(env, 'STUDY_PLAN_RATE_LIMIT', 20, 1, 200),
     rateLimitWindowMs: integer(env, 'RATE_LIMIT_WINDOW_MS', 60_000, 1_000, 3_600_000),
+    maxConcurrentBrowsers: integer(env, 'MAX_CONCURRENT_BROWSERS', 2, 1, 10),
+    browserQueueTimeoutMs: integer(env, 'BROWSER_QUEUE_TIMEOUT_MS', 15_000, 500, 120_000),
     ...versionMetadata(env),
   };
   Object.defineProperty(config, 'rawEnv', { value: { ...env }, enumerable: false });

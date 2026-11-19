@@ -43,6 +43,8 @@ import { createMetrics } from './metrics.js';
 import { createCorsOriginValidator, createRequestIdMiddleware, createRequestTelemetryMiddleware, createSecurityHeadersMiddleware, createTimeoutMiddleware } from './httpMiddleware.js';
 import { createInMemoryRateLimiter, ipRateLimitKey, userRateLimitKey } from './rateLimit.js';
 import { createGracefulShutdown, registerShutdownSignals } from './gracefulShutdown.js';
+import { createBrowserPool } from './browserPool.js';
+import { AppError } from './appError.js';
 
 function asyncRoute(handler) {
   return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
@@ -102,6 +104,10 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
   const loginRateLimit = createInMemoryRateLimiter({ limit: config.loginRateLimit, windowMs: config.rateLimitWindowMs, key: ipRateLimitKey });
   const importRateLimit = createInMemoryRateLimiter({ limit: config.importRateLimit, windowMs: config.rateLimitWindowMs, key: userRateLimitKey });
   const planRateLimit = createInMemoryRateLimiter({ limit: config.planRateLimit, windowMs: config.rateLimitWindowMs, key: userRateLimitKey });
+  const browserPool = dependencies.browserPool || createBrowserPool({
+    maxConcurrent: config.maxConcurrentBrowsers,
+    queueTimeoutMs: config.browserQueueTimeoutMs,
+  });
 
   app.get(['/health', '/healthz'], (_req, res) => res.json({
     status: 'ok', service: 'timeline-scele-auth', version: config.version, environment: config.appEnv,
@@ -123,12 +129,20 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
     }
     try {
       const normalizedUsername = normalizeSceleUsername(username);
-      const storageState = await login(normalizedUsername, password, { signal: req.abortSignal });
+      const storageState = await browserPool.run(
+        () => login(normalizedUsername, password, { signal: req.abortSignal }),
+        { signal: req.abortSignal }
+      );
       const uid = uidForUsername(normalizedUsername);
       await db.collection('sceleSessions').doc(uid).set({ username: normalizedUsername, storageState: encryptJson(storageState), sessionStatus: 'active', expiredAt: FieldValue.delete(), updatedAt: FieldValue.serverTimestamp() }, { merge: true });
       const customToken = await auth.createCustomToken(uid, { provider: 'scele' });
       res.json({ customToken });
-    } catch {
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'BROWSER_POOL_BUSY') {
+        if (error.retryAfterSeconds) res.set('Retry-After', String(error.retryAfterSeconds));
+        res.status(503).json({ error: error.code, message: error.message, requestId: req.requestId, retryAfterSeconds: error.retryAfterSeconds });
+        return;
+      }
       res.status(401).json({ error: 'SCELE_LOGIN_FAILED', message: 'Login SCELE gagal. Periksa kredensial atau coba lagi.', requestId: req.requestId });
     }
   }));
@@ -209,7 +223,8 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
       const scrapeService = createScrapeService({
         gate: new DistributedScrapeGate({ localGate: localScrapeGate, repository: createFirestoreScrapeCoordinationRepository(db), cooldownSeconds, lockTtlSeconds }),
         runRepository: createFirestoreScrapeRunRepository(db, { retentionCount: scrapeRunRetentionCount }),
-        scrapeCourses, extractAssignments: extractAllAssignments,
+        scrapeCourses: (state, options) => browserPool.run(() => scrapeCourses(state, options), { signal: options?.signal }),
+        extractAssignments: extractAllAssignments,
         activityService: createActivityService({ repository: activityRepository, logger }), buildTimeline,
         async writeTimeline({ uid: timelineUid, timeline, runId }) {
           await db.collection('userTimelines').doc(timelineUid).set({ ...timeline, scrapedAt: FieldValue.serverTimestamp(), lastScrapeRunId: runId });
@@ -222,7 +237,12 @@ export function createApplication({ config = loadConfig(), dependencies = {} } =
       if (result.status === 'failed' && result.error === 'SCELE_SESSION_EXPIRED') {
         await db.collection('sceleSessions').doc(uid).set({ sessionStatus: 'expired', expiredAt: FieldValue.serverTimestamp() }, { merge: true }).catch(() => undefined);
       }
-      const failedStatus = result.error === 'SCELE_SESSION_EXPIRED' ? 401 : 502;
+      const failedStatus = result.error === 'SCELE_SESSION_EXPIRED'
+        ? 401
+        : result.error === 'BROWSER_POOL_BUSY'
+          ? 503
+          : 502;
+      if (result.error === 'BROWSER_POOL_BUSY') res.set('Retry-After', '10');
       res.status(result.status === 'failed' ? failedStatus : 200).json(result);
     } catch (error) {
       metrics.increment('scrape_failures_total', { errorCode: error?.code || 'SCRAPE_SERVICE_ERROR' });

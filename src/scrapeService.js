@@ -243,8 +243,8 @@ export function createScrapeService({
         const errorCode =
           error instanceof ScrapePipelineError
             ? error.code
-            : error?.code === 'SCELE_SESSION_EXPIRED'
-              ? 'SCELE_SESSION_EXPIRED'
+            : error?.code === 'SCELE_SESSION_EXPIRED' || error?.code === 'BROWSER_POOL_BUSY'
+              ? error.code
               : 'SCRAPE_FAILED';
         if (!runClosed) {
           await closeRun({
