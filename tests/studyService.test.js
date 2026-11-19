@@ -136,7 +136,9 @@ test('resource recommendations use curated entries then labeled fallback', async
   const result = await service.getResourceRecommendations({ uid: 'u1', subjectId: custom.id }); assert.equal(result.curated.length, 0); assert.ok(result.fallback.every((entry) => entry.label === 'Pencarian terarah'));
 });
 
-test('subject safety limit returns structured error', async () => {
+test('AUD-08: subject safety limit blocks create while reads remain accessible', async () => {
   const { state, service } = harness(); for (let index = 0; index < 101; index += 1) state.subjects.set(`u1:x${index}`, { id: `x${index}`, uid: 'u1', displayName: `X${index}`, normalizedKey: `x${index}`, source: 'manual', status: 'active' });
-  await assert.rejects(() => service.listSubjects({ uid: 'u1' }), (error) => error instanceof StudyError && error.code === 'SUBJECT_LIMIT_REACHED');
+  const listed = await service.listSubjects({ uid: 'u1' });
+  assert.equal(listed.subjects.length, 101);
+  await assert.rejects(() => service.createSubject({ uid: 'u1', input: { source: 'manual', displayName: 'Overflow' } }), (error) => error instanceof StudyError && error.code === 'SUBJECT_LIMIT_REACHED');
 });

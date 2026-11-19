@@ -576,3 +576,33 @@ test('gradebook result includes letter-grade targets and summaries expose credit
   assert.equal(listed.credits, 4);
   assert.equal(listed.summary.letters.guaranteedLetter, 'D', '48 earned so far is already at least a D');
 });
+
+test('AUD-08: over-limit gradebooks and components remain readable and archivable while create stays blocked', async () => {
+  const repository = createFakeRepository();
+  const service = createGradebookService({
+    repository,
+    limits: { gradebooks: 2, categories: 2, components: 2, scenarios: 2 },
+  });
+  // Seed 3 active gradebooks directly (simulating a TOCTOU over-limit state).
+  const gb1 = await repository.createGradebook('user-a', { courseName: 'MK 1', gradingScale: 'percentage', status: 'active' });
+  await repository.createGradebook('user-a', { courseName: 'MK 2', gradingScale: 'percentage', status: 'active' });
+  await repository.createGradebook('user-a', { courseName: 'MK 3', gradingScale: 'percentage', status: 'active' });
+  const cat = await repository.createCategory('user-a', gb1.id, { name: 'Tugas', weightMode: 'fixed', weight: 100, aggregation: 'simple_mean', status: 'active' });
+  await repository.createComponent('user-a', gb1.id, { name: 'T1', categoryId: cat.id, weightMode: 'equal_in_category', scoreStatus: 'pending', status: 'active' });
+  await repository.createComponent('user-a', gb1.id, { name: 'T2', categoryId: cat.id, weightMode: 'equal_in_category', scoreStatus: 'pending', status: 'active' });
+  await repository.createComponent('user-a', gb1.id, { name: 'T3', categoryId: cat.id, weightMode: 'equal_in_category', scoreStatus: 'pending', status: 'active' });
+
+  // Read & archive must NOT fail with GRADEBOOK_DATA_LIMIT_EXCEEDED.
+  const listed = await service.listGradebooks({ uid: 'user-a' });
+  assert.equal(listed.gradebooks.length, 3);
+  const detail = await service.getGradebook({ uid: 'user-a', gradebookId: gb1.id });
+  assert.equal(detail.components.length, 3);
+  await service.archiveCategory({ uid: 'user-a', gradebookId: gb1.id, categoryId: cat.id });
+  await service.archiveGradebook({ uid: 'user-a', gradebookId: gb1.id });
+
+  // Create still rejects when at/above limit.
+  await assert.rejects(
+    () => service.createGradebook({ uid: 'user-a', input: { courseName: 'MK 4' } }),
+    (error) => error instanceof GradebookError && error.code === 'GRADEBOOK_LIMIT_REACHED'
+  );
+});

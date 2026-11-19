@@ -187,7 +187,7 @@ export function createGradebookService({ repository, limits }) {
     );
   }
 
-  async function loadBundle(uid, gradebookId) {
+  async function loadBundle(uid, gradebookId, { enforceLimits = false } = {}) {
     await requireGradebook(uid, gradebookId);
     const bundle = await repository.loadBundle(uid, gradebookId, limits);
     bundle.gradebook = activeOrNotFound(
@@ -195,7 +195,7 @@ export function createGradebookService({ repository, limits }) {
       'GRADEBOOK_NOT_FOUND',
       'Gradebook'
     );
-    assertBundleLimits(bundle, limits);
+    if (enforceLimits) assertBundleLimits(bundle, limits);
     return bundle;
   }
 
@@ -461,17 +461,9 @@ export function createGradebookService({ repository, limits }) {
         uid,
         limits.gradebooks + 1
       );
-      if (gradebooks.length > limits.gradebooks) {
-        throw new GradebookError(
-          'GRADEBOOK_DATA_LIMIT_EXCEEDED',
-          'Jumlah gradebook melewati safety limit.',
-          409
-        );
-      }
       const summaries = [];
       for (const gradebook of gradebooks) {
         const bundle = await repository.loadBundle(uid, gradebook.id, limits);
-        assertBundleLimits(bundle, limits);
         const result = resultForBundle(bundle);
         summaries.push({
           ...publicValue(gradebook),
@@ -595,13 +587,6 @@ export function createGradebookService({ repository, limits }) {
         gradebookId,
         limits.components + 1
       );
-      if (components.length > limits.components) {
-        throw new GradebookError(
-          'GRADEBOOK_DATA_LIMIT_EXCEEDED',
-          'Jumlah komponen melewati safety limit.',
-          409
-        );
-      }
       await repository.archiveComponents(
         uid,
         gradebookId,

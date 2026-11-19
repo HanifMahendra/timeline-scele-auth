@@ -71,11 +71,10 @@ export function createStudyService({ subjectRepository, topicRepository, planRep
     }
   }
   async function listAllPlanSessions(uid) {
-    const plans = await planRepository.listPlans(uid, limits.plans + 1); if (plans.length > limits.plans) throw new StudyError('STUDY_PLAN_TOO_LARGE', 'Jumlah plan melewati safety limit.', 409);
+    const plans = await planRepository.listPlans(uid, limits.plans + 1);
     const sessions = [];
     for (const plan of plans) {
       const entries = await planRepository.listPlanSessions(uid, plan.id, limits.sessions + 1);
-      if (entries.length > limits.sessions) throw new StudyError('STUDY_PLAN_TOO_LARGE', 'Jumlah session melewati safety limit.', 409);
       sessions.push(...entries);
     }
     return sessions;
@@ -84,13 +83,11 @@ export function createStudyService({ subjectRepository, topicRepository, planRep
   return {
     async listSubjects({ uid }) {
       const subjects = await subjectRepository.listSubjects(uid, limits.subjects + 1);
-      if (subjects.length > limits.subjects) throw new StudyError('SUBJECT_LIMIT_REACHED', 'Jumlah subject melewati safety limit.', 409);
       const activities = await activityRepository.loadAll(uid);
       const sessions = await listAllPlanSessions(uid);
       const output = [];
       for (const subject of subjects) {
         const topics = await topicRepository.listTopics(uid, subject.id, limits.topics + 1);
-        if (topics.length > limits.topics) throw new StudyError('STUDY_PLAN_TOO_LARGE', 'Jumlah topik melewati safety limit.', 409);
         const deadlines = activities.filter((activity) => activity.courseId === subject.sourceCourseId && activity.lifecycleState !== 'missing' && activity.deadlineISO).sort((a, b) => a.deadlineISO.localeCompare(b.deadlineISO));
         let gradeTargetGap = null;
         if (subject.sourceGradebookId) {
@@ -110,7 +107,6 @@ export function createStudyService({ subjectRepository, topicRepository, planRep
     },
     async getSubject({ uid, subjectId }) {
       const subject = await requireSubject(uid, subjectId); const topics = await topicRepository.listTopics(uid, subjectId, limits.topics + 1);
-      if (topics.length > limits.topics) throw new StudyError('STUDY_PLAN_TOO_LARGE', 'Jumlah topik melewati safety limit.', 409);
       const sessions = await listAllPlanSessions(uid);
       return { subject: publicValue(subject), topics: publicValue(topics), progress: summaryForSubject(topics, sessions) };
     },
@@ -150,7 +146,7 @@ export function createStudyService({ subjectRepository, topicRepository, planRep
       const updated = await subjectRepository.updateSubject(uid, subjectId, { catalogSubjectKey: catalogSubject.key });
       return { subject: publicValue(updated), createdTopics: created, catalogVersions: { subjects: SUBJECT_CATALOG_VERSION, topics: TOPIC_CATALOG_VERSION } };
     },
-    async listTopics({ uid, subjectId }) { await requireSubject(uid, subjectId); const topics = await topicRepository.listTopics(uid, subjectId, limits.topics + 1); if (topics.length > limits.topics) throw new StudyError('STUDY_PLAN_TOO_LARGE', 'Jumlah topik melewati batas.', 409); return { topics: publicValue(topics) }; },
+    async listTopics({ uid, subjectId }) { await requireSubject(uid, subjectId); const topics = await topicRepository.listTopics(uid, subjectId, limits.topics + 1); return { topics: publicValue(topics) }; },
     async createTopic({ uid, subjectId, input }) {
       const subject = await requireSubject(uid, subjectId); const existing = await topicRepository.listTopics(uid, subjectId, limits.topics); if (existing.length >= limits.topics) throw new StudyError('STUDY_PLAN_TOO_LARGE', 'Batas topik tercapai.', 409);
       const validated = validateTopicInput(input); const candidate = { ...validated, id: 'candidate_topic', subjectId, prerequisiteTopicIds: validated.prerequisiteTopicIds ?? [], order: validated.order ?? existing.length * 10 + 10, difficulty: validated.difficulty ?? 'beginner', status: validated.status ?? 'not_started', masteryLevel: validated.masteryLevel ?? 'unknown', progressPercent: validated.status === 'completed' ? 100 : validated.progressPercent ?? 0 };
@@ -169,7 +165,7 @@ export function createStudyService({ subjectRepository, topicRepository, planRep
     async deleteTopic({ uid, subjectId, topicId }) { await requireTopic(uid, subjectId, topicId); const existing = await topicRepository.listTopics(uid, subjectId, limits.topics + 1); if (existing.some((topic) => topic.id !== topicId && (topic.prerequisiteTopicIds ?? []).includes(topicId))) throw new StudyError('INVALID_TOPIC_INPUT', 'Topik masih menjadi prasyarat topik lain.', 409); await topicRepository.deleteTopic(uid, subjectId, topicId); return { ok: true }; },
     async getPreferences({ uid }) { return { preferences: publicValue(await preferencesFor(uid)) }; },
     async updatePreferences({ uid, input }) { return { preferences: publicValue(await planRepository.setPreferences(uid, validatePreferences(input, limits))) }; },
-    async listPlans({ uid }) { const plans = await planRepository.listPlans(uid, limits.plans + 1); if (plans.length > limits.plans) throw new StudyError('STUDY_PLAN_TOO_LARGE', 'Jumlah plan melewati batas.', 409); return { plans: publicValue(plans) }; },
+    async listPlans({ uid }) { const plans = await planRepository.listPlans(uid, limits.plans + 1); return { plans: publicValue(plans) }; },
     async generatePlanDraft({ uid, input }) {
       const preferences = await preferencesFor(uid); const generationInput = validatePlanGenerationInput(input, preferences, limits); const effectivePreferences = { ...preferences, defaultDailyMinutes: generationInput.dailyMinutes };
       const allSubjects = await subjectRepository.listSubjects(uid, limits.subjects + 1); const selected = generationInput.subjectIds.map((id) => active(allSubjects.find((subject) => subject.id === id), 'SUBJECT_NOT_FOUND', 'Subject'));
@@ -197,7 +193,7 @@ export function createStudyService({ subjectRepository, topicRepository, planRep
       const created = await planRepository.createDraft(uid, draftInput, generated.sessions);
       return { draft: publicValue(created.draft), sessions: publicValue(created.sessions), preservedSessions: publicValue(existingSessions.filter((session) => preservedSessionIds.includes(session.id))), preview: { replacedSessionIds: replacementSessionIds, warnings: generated.warnings, unscheduledTopics: generated.unscheduledTopics } };
     },
-    async getPlanDraft({ uid, draftId }) { requireStudyId(draftId, 'draftId'); const draft = await planRepository.getDraft(uid, draftId); if (!draft) throw new StudyError('STUDY_PLAN_DRAFT_NOT_FOUND', 'Draft tidak ditemukan.', 404); const sessions = await planRepository.listDraftSessions(uid, draftId, limits.sessions + 1); if (sessions.length > limits.sessions) throw new StudyError('STUDY_PLAN_TOO_LARGE', 'Draft session melewati batas.', 409); return { draft: publicValue(draft), sessions: publicValue(sessions) }; },
+    async getPlanDraft({ uid, draftId }) { requireStudyId(draftId, 'draftId'); const draft = await planRepository.getDraft(uid, draftId); if (!draft) throw new StudyError('STUDY_PLAN_DRAFT_NOT_FOUND', 'Draft tidak ditemukan.', 404); const sessions = await planRepository.listDraftSessions(uid, draftId, limits.sessions + 1); return { draft: publicValue(draft), sessions: publicValue(sessions) }; },
     async applyPlanDraft({ uid, draftId, expectedVersion, applyToken }) {
       requireStudyId(draftId, 'draftId'); const draft = await planRepository.getDraft(uid, draftId); if (!draft) throw new StudyError('STUDY_PLAN_DRAFT_NOT_FOUND', 'Draft tidak ditemukan.', 404);
       if (draft.status === 'applied') {
@@ -214,7 +210,7 @@ export function createStudyService({ subjectRepository, topicRepository, planRep
       return { planId: result.planId, alreadyApplied: result.outcome === 'already_applied' };
     },
     async cancelPlanDraft({ uid, draftId }) { const draft = await planRepository.getDraft(uid, requireStudyId(draftId, 'draftId')); if (!draft) throw new StudyError('STUDY_PLAN_DRAFT_NOT_FOUND', 'Draft tidak ditemukan.', 404); if (draft.status === 'applied') throw new StudyError('STUDY_PLAN_ALREADY_APPLIED', 'Draft sudah diterapkan.', 409); return { draft: publicValue(await planRepository.updateDraft(uid, draftId, { status: 'cancelled', cancelledAt: now(), version: draft.version + 1 })) }; },
-    async getPlan({ uid, planId }) { const plan = await requirePlan(uid, planId); const sessions = await planRepository.listPlanSessions(uid, planId, limits.sessions + 1); if (sessions.length > limits.sessions) throw new StudyError('STUDY_PLAN_TOO_LARGE', 'Jumlah session melewati batas.', 409); return { plan: publicValue(plan), sessions: publicValue(sessions) }; },
+    async getPlan({ uid, planId }) { const plan = await requirePlan(uid, planId); const sessions = await planRepository.listPlanSessions(uid, planId, limits.sessions + 1); return { plan: publicValue(plan), sessions: publicValue(sessions) }; },
     async updatePlan({ uid, planId, input }) { await requirePlan(uid, planId); const patch = {}; if (input.name !== undefined) { if (typeof input.name !== 'string' || !input.name.trim() || input.name.trim().length > 160) throw new StudyError('INVALID_STUDY_PLAN_INPUT', 'Nama plan tidak valid.'); patch.name = input.name.trim(); } if (input.status !== undefined) { if (!['active', 'completed', 'archived'].includes(input.status)) throw new StudyError('INVALID_STUDY_PLAN_INPUT', 'Status plan tidak valid.'); patch.status = input.status; } if (!Object.keys(patch).length) throw new StudyError('INVALID_STUDY_PLAN_INPUT', 'Tidak ada perubahan plan.'); return { plan: publicValue(await planRepository.updatePlan(uid, planId, patch)) }; },
     async archivePlan({ uid, planId }) { await requirePlan(uid, planId); return { plan: publicValue(await planRepository.updatePlan(uid, planId, { status: 'archived', archivedAt: now() })) }; },
     async updateSession({ uid, planId, sessionId, input }) {
