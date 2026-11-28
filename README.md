@@ -9,7 +9,7 @@ app_port: 7860
 
 # Scheduler Backend
 
-Layanan backend untuk [**Scheduler**](https://github.com/HanifMahendra/timelineScraper) — aplikasi web yang merangkum tugas, kuis, dan forum dari SCELE ke dalam satu timeline, serta membantu memantau nilai dan merencanakan target IP.
+Layanan backend untuk [**Scheduler**](https://timeline-automated-scraper.web.app) — aplikasi web yang merangkum tugas, kuis, dan forum dari SCELE ke dalam satu timeline, serta membantu memantau nilai dan merencanakan target IP.
 
 🔗 **Website:** [timeline-automated-scraper.web.app](https://timeline-automated-scraper.web.app)
 
